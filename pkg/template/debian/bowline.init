@@ -41,7 +41,12 @@ case "$1" in
         log_daemon_msg "Stopping $DESC" "$NAME"
         rv=$(/usr/bin/curl --silent http://127.0.0.1:8080/quit)
         echo -e "\n$rv"
-        log_end_msg 0
+        for i in $(seq 50); do
+            start-stop-daemon --status --pidfile $PIDFILE --name $NAME || break
+            sleep 0.2
+        done
+        ! start-stop-daemon --status --pidfile $PIDFILE --name $NAME
+        log_end_msg $?
         ;;
 
     reload)
@@ -68,7 +73,6 @@ case "$1" in
 
     restart)
         $0 stop
-        sleep 1
         $0 start
         ;;
 
