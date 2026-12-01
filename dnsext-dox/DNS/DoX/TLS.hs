@@ -3,16 +3,18 @@
 
 module DNS.DoX.TLS where
 
-import Control.Concurrent
+import Control.Concurrent.STM (STM, retry)
 import qualified Control.Exception as E
-import Data.ByteString.Char8 ()
 import qualified Data.ByteString as BS
+import Data.ByteString.Char8 ()
+import qualified Data.ByteString.Lazy as LBS
+import Data.IORef (newIORef, readIORef, writeIORef)
 import qualified Network.HTTP2.TLS.Client as H2TLS
 import qualified Network.HTTP2.TLS.Internal as H2TLS
 import Network.TLS
-import System.Timeout (timeout)
 
 import DNS.Do53.Internal
+import DNS.DoX.GiveUp
 import DNS.DoX.Imports
 import DNS.DoX.SAN
 import qualified DNS.Log as Log
@@ -22,18 +24,22 @@ tlsPersistentResolver :: PersistentResolver
 tlsPersistentResolver ri@ResolveInfo{..} body = toDNSError "tlsPersistentResolver" $ do
     settings <- makeSettings ri tag
     -- Using a fresh connection
-    withHandshakeTimeout ri $ \established ->
-        H2TLS.runTLS settings (show rinfoIP) rinfoPort "dot" $ \ctx _ _ -> do
-            established
-            let sendDoT = sendVC $ H2TLS.sendManyTLS ctx
-                -- connection timeout, not query timeout
-                to = ractionTimeoutTime rinfoActions * 10
-            -- One reader for the connection: recvTLS hands over a whole TLS
-            -- record, so two answers written together arrive together and
-            -- a reader made for each message would drop the second.
-            recvVC' <- makeRecvVC rinfoVCLimit $ H2TLS.recvTLS ctx
-            let recvDoT = withTimeout' to recvVC'
-            vcPersistentResolver tag (\bs _ -> sendDoT bs) (const recvDoT) ri body
+    runDoT ri settings $ \ctx -> do
+        let sendDoT bs g = sendVC (\bss -> sendDoTWith ctx bss g) bs
+            -- connection timeout, not query timeout
+            to = ractionTimeoutTime rinfoActions * 10
+        -- One reader for the connection: recvTLS hands over a whole TLS
+        -- record, so two answers written together arrive together and
+        -- a reader made for each message would drop the second.
+        -- 'stopRef' holds the receiver's own give-up.
+        stopRef <- newIORef retry
+        recvVC' <- makeRecvVC rinfoVCLimit $ readIORef stopRef >>= recvDoTWith ctx
+        let recvDoT g = do
+                d <- deadline to
+                (writeIORef stopRef (g <|> d) >> recvVC') `E.catch` \GaveUp -> do
+                    late <- gaveUp d
+                    E.throwIO $ if late then E.toException TimeoutExpired else E.toException GaveUp
+        vcPersistentResolver tag sendDoT recvDoT ri body
   where
     tag = nameTag ri "TLS"
 
@@ -68,57 +74,61 @@ makeSettings ResolveInfo{..} tag = do
                     ~msg = ver ++ "(" ++ mode ++ ")"
                 ractionOnConnectionInfo rinfoActions tag msg
             , -- intentionally 10 times larger
-              H2TLS.settingsTimeout = ractionTimeoutTime rinfoActions `div` 100000
+              H2TLS.settingsTimeout = case ractionTimeoutTime rinfoActions of
+                t | t < 0 -> 0 -- never, as a negative timeout is
+                  | otherwise -> max 1 (t `div` 100000)
             }
 
 tlsResolver :: OneshotResolver
 tlsResolver ri@ResolveInfo{..} q qctl = toDNSError "tlsResolver" $ do
     settings <- makeSettings ri tag
     -- Using a fresh connection
-    withHandshakeTimeout ri $ \established ->
-        H2TLS.runTLS settings (show rinfoIP) rinfoPort "dot" $ \ctx _ _ -> do
-            established
-            let sendDoT = sendVC $ H2TLS.sendManyTLS ctx
-                to = ractionTimeoutTime rinfoActions
-                recvDoT = withTimeout' to $ recvVC rinfoVCLimit $ H2TLS.recvTLS ctx
-            vcResolver tag (\bs _ -> sendDoT bs) (const recvDoT) ri q qctl
+    runDoT ri settings $ \ctx -> do
+        let sendDoT bs g = sendVC (\bss -> sendDoTWith ctx bss g) bs
+            recvDoT g = recvVC rinfoVCLimit $ recvDoTWith ctx g
+        vcResolver tag sendDoT recvDoT ri q qctl
   where
     tag = nameTag ri "TLS"
 
-withTimeout :: ResolveInfo -> IO (Either DNSError Reply) -> IO (Either DNSError Reply)
-withTimeout ResolveInfo{..} action = do
-    mres <- timeout (ractionTimeoutTime rinfoActions) action
-    case mres of
-        Nothing -> return $ Left TimeoutExpired
-        Just res -> return res
+-- | Gives up connecting and the TLS handshake at the query timeout.
+connectGiveUp :: ResolveInfo -> IO GiveUp
+connectGiveUp ResolveInfo{..} = newGiveUp =<< deadline (ractionTimeoutTime rinfoActions)
 
-withTimeout' :: Int -> IO a -> IO a
-withTimeout' to action = do
-    mres <- timeout to action
-    case mres of
-        Nothing -> E.throwIO TimeoutExpired
-        Just res -> return res
-
--- | Running an action which has to set a connection up before it can do
---   anything.
---
---   Setting the connection up is outside the query timeout, which only
---   covers reading an answer once there is somewhere to read it from.
---   A peer which accepts the connection and then says nothing therefore
---   used to leave us in the TLS handshake for as long as it cared to
---   hold the socket open.  The timer here is stopped by the action
---   itself, with the @IO ()@ it is handed, as soon as the connection is
---   up, so that a connection which is meant to last is not cut off.
-withHandshakeTimeout :: ResolveInfo -> (IO () -> IO a) -> IO a
-withHandshakeTimeout ResolveInfo{..} action = do
-    up <- newEmptyMVar
-    caller <- myThreadId
-    E.bracket (forkIO $ watch caller up) killThread $ \_ ->
-        action $ void $ tryPutMVar up ()
+-- | DoT over a fresh connection, giving up its setup with 'TimeoutExpired'.
+runDoT :: ResolveInfo -> H2TLS.Settings -> (Context -> IO a) -> IO a
+runDoT ri@ResolveInfo{..} settings action = do
+    gu <- connectGiveUp ri
+    let action' ctx _ _ = disarm gu >> action ctx
+    orTimeoutExpired
+        =<< H2TLS.runTLSWith cliconf settings ipstr rinfoPort "dot" action' (giveUpSTM gu)
   where
-    watch caller up = do
-        got <- timeout (ractionTimeoutTime rinfoActions) $ takeMVar up
-        when (isNothing got) $ E.throwTo caller TimeoutExpired
+    ipstr = show rinfoIP
+    cliconf = H2TLS.defaultClientConfig settings $ H2TLS.defaultAuthority ipstr
+
+-- | Sends, giving up with 'GaveUp'; the sender and the receiver never
+--   share a give-up.
+sendDoTWith :: Context -> [ByteString] -> STM () -> IO ()
+sendDoTWith ctx bss g =
+    orGaveUp $ respectingGracefulClose ctx (Right ()) $ sendDataWith ctx (LBS.fromChunks bss) g
+
+-- | Receives, giving up with 'GaveUp'.
+recvDoTWith :: Context -> STM () -> IO ByteString
+recvDoTWith ctx g = orGaveUp $ H2TLS.recvTLSWith ctx g
+
+-- | Gives up a query at the query timeout, answering 'TimeoutExpired'.
+queryGivingUp
+    :: ResolveInfo -> (STM () -> IO (Either DNSError a)) -> IO (Either DNSError a)
+queryGivingUp ResolveInfo{..} action = do
+    g <- deadline $ ractionTimeoutTime rinfoActions
+    action g `E.catch` \e -> do
+        given <- gaveUp g
+        if given && isSync e then return (Left TimeoutExpired) else E.throwIO e
+
+-- | Asynchronous exceptions belong to others and never count as giving up.
+isSync :: E.SomeException -> Bool
+isSync e = case E.fromException e of
+    Just (E.SomeAsyncException _) -> False
+    Nothing -> True
 
 ----------------------------------------------------------------
 
