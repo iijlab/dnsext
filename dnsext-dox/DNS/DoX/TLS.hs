@@ -33,7 +33,7 @@ tlsPersistentResolver ri@ResolveInfo{..} body = toDNSError "tlsPersistentResolve
             -- a reader made for each message would drop the second.
             recvVC' <- makeRecvVC rinfoVCLimit $ H2TLS.recvTLS ctx
             let recvDoT = withTimeout' to recvVC'
-            vcPersistentResolver tag sendDoT recvDoT ri body
+            vcPersistentResolver tag (\bs _ -> sendDoT bs) (const recvDoT) ri body
   where
     tag = nameTag ri "TLS"
 
@@ -81,7 +81,7 @@ tlsResolver ri@ResolveInfo{..} q qctl = toDNSError "tlsResolver" $ do
             let sendDoT = sendVC $ H2TLS.sendManyTLS ctx
                 to = ractionTimeoutTime rinfoActions
                 recvDoT = withTimeout' to $ recvVC rinfoVCLimit $ H2TLS.recvTLS ctx
-            vcResolver tag sendDoT recvDoT ri q qctl
+            vcResolver tag (\bs _ -> sendDoT bs) (const recvDoT) ri q qctl
   where
     tag = nameTag ri "TLS"
 
