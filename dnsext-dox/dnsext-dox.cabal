@@ -25,6 +25,7 @@ library
         DNS.DoX.Internal
 
     other-modules:
+        DNS.DoX.GiveUp
         DNS.DoX.HTTP2
         DNS.DoX.HTTP3
         DNS.DoX.Imports
@@ -49,7 +50,9 @@ library
         http3 >=0.2 && <0.3,
         iproute,
         network >=3.2.8 && <4.1,
+        network-run >=0.9 && <0.10,
         quic >=0.4 && <0.5,
+        stm,
         tls >=2.7 && <2.8
 
     if impl(ghc >=8)
@@ -66,6 +69,7 @@ test-suite spec
         ResolverSpec
         SVCBSpec
         SetupSpec
+        TLSSpec
 
     default-language:   Haskell2010
     ghc-options:        -Wall -threaded
@@ -81,7 +85,8 @@ test-suite spec
         http-types,
         http2,
         http2-tls,
-        network
+        network,
+        tls
 
     if (os(windows) && impl(ghc >=9.0))
         ghc-options: -with-rtsopts=--io-manager=native
