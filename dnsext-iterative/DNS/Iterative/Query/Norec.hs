@@ -5,7 +5,10 @@ module DNS.Iterative.Query.Norec where
 
 -- GHC packages
 import Control.Concurrent (myThreadId)
-import Control.Exception (bracket_, try)
+import Control.Concurrent.STM
+import Control.Concurrent.Async (waitCatch)
+import Control.Exception (SomeAsyncException (..), bracket_, catch, finally, fromException, throwIO)
+import Data.Foldable (toList)
 
 -- other packages
 
@@ -13,6 +16,9 @@ import Control.Exception (bracket_, try)
 import DNS.Types
 
 -- dnsext-utils
+import qualified DNS.Log as Log
+import qualified DNS.ThreadAsync as TAsync
+import qualified DNS.ThreadStats as TStat
 import DNS.WorkerStats
 
 -- dnsext-do53
@@ -22,7 +28,6 @@ import DNS.Do53.Client (
  )
 import qualified DNS.Do53.Client as DNS
 import DNS.Do53.Internal (
-    ResolveEnv (..),
     ResolveActions (..),
     ResolveInfo (..),
     defaultResolveInfo,
@@ -47,7 +52,7 @@ norec cxt wstat qcase askTCP dnssecOK aservers name typ =
     body = steppedWait wstat TimeoutExpired RetryLimitExceeded waitInterval axs
     axs = [(tag ++ ".q1", action), (tag ++ ".q2", action)]
     tag = let (a:|as) = aservers in show name ++ " " ++ show typ ++ ": " ++ show (a:as)
-    action = debugDelay >> norec_ 500_000 cxt wstat qcase askTCP dnssecOK aservers name typ
+    action giveUp = debugDelay >> norec_ 500_000 cxt wstat qcase askTCP dnssecOK aservers name typ giveUp
     setThId = setThreadId wstat =<< myThreadId
     closeTasks  = clearTasks wstat
     waitInterval = 250_000
@@ -71,14 +76,14 @@ norec cxt wstat qcase askTCP dnssecOK aservers name typ =
   >>> bind s $ SockAddrInet 0 $ tupleToHostAddress (127, 0, 0, 1)
   >>> port <- socketPort s
   >>> env <- newEmptyEnv
-  >>> either (Left . fst . unwrapDNSErrorInfo) (const $ Right ()) <$> norec_ 100000 env noopWorkerStat False (("127.0.0.1", port) :| []) "example.org." A
+  >>> either (Left . fst . unwrapDNSErrorInfo) (const $ Right ()) <$> norec_ 100000 env noopWorkerStat lowerCase noMoreTCP False (("127.0.0.1", port) :| []) "example.org." A retry
   Left TimeoutExpired
   >>> close s
 -}
 norec_
     :: Int -> Env -> WorkerStatOP -> QNameCase -> (Question -> DNSMessage -> Bool) -> Bool -> NonEmpty Address
-    -> Domain -> TYPE -> IO (Either DNSError DNSMessage)
-norec_ utimeout cxt wstat qcase askTCP dnssecOK aservers name typ = do
+    -> Domain -> TYPE -> STM () -> IO (Either DNSError DNSMessage)
+norec_ utimeout cxt wstat qcase askTCP dnssecOK aservers name typ giveUp = do
     asps@(x:|xs) <- sequence [ (,) x <$> getBlockingStatOP | x <- aservers ]
     addTasks wstat [bstat | (_, bstat) <- x:xs]
     let riActions bstatOP =
@@ -100,18 +105,58 @@ norec_ utimeout cxt wstat qcase askTCP dnssecOK aservers name typ = do
                 }
             | ((aserver, port), bstatOP) <- asps
             ]
-        renv =
-            ResolveEnv
-                { renvResolver      = udpTcpResolver1 qcase askTCP
-                , renvConcurrent    = True -- should set True if multiple RIs are provided
-                , renvResolveInfos  = ris
-                }
         q = Question name typ IN
         doFlagSet
             | dnssecOK = FlagSet
             | otherwise = FlagClear
         qctl = DNS.rdFlag FlagClear <> DNS.doFlag doFlagSet
-    -- With one server, 'DNS.resolve' throws what 'udpTcpResolver1' throws;
-    -- it is returned as a value, as with several servers.
-    either Left (fmap DNS.replyDNSMessage) <$> try (DNS.resolve renv q qctl)
+    fmap DNS.replyDNSMessage <$> raceResolve (udpTcpResolver1 qcase askTCP) ris q qctl giveUp
+{- FOURMOLU_ENABLE -}
+
+{- FOURMOLU_DISABLE -}
+-- | Asks all servers at the same time. The first answer is returned,
+--   and the other queries give up. If no server answers, the last error
+--   is returned.
+raceResolve
+    :: (STM () -> DNS.OneshotResolver) -> NonEmpty ResolveInfo -> Question -> DNS.QueryControls -> STM ()
+    -> IO (Either DNSError DNS.Reply)
+raceResolve rslv (ri :| []) q qctl giveUp = resolve1 rslv ri q qctl giveUp
+raceResolve rslv ris q@(Question qn qt _) qctl giveUp = do
+    done <- newTVarIO False
+    results <- newTQueueIO
+    caller <- TStat.getThreadLabel
+    let giveUp' = giveUp <|> (readTVar done >>= check)
+    let asking =
+            [ (caller ++ ".do53-res: " ++ show (rinfoIP ri),
+               resolve1 rslv ri q qctl giveUp' >>= atomically . writeTQueue results . (,) ri)
+            | ri <- toList ris ]
+        collect :: Int -> IO (Either DNSError DNS.Reply)
+        collect n = do
+            (ri, r) <- atomically $ readTQueue results
+            case r of
+                Right rply -> do
+                    atomically $ writeTVar done True
+                    ractionLog (rinfoActions ri) Log.DEMO Nothing
+                        ["    query @" ++ DNS.fromNameTag (DNS.replyTag rply) ++ " " ++ show qn ++ " " ++ show qt ++ ": win"]
+                    return $ Right rply
+                Left e
+                    | n <= 1 -> return $ Left e
+                    | otherwise -> collect (n - 1)
+    -- When 'collect' returns or throws, the other queries give up.
+    -- Then we wait for them to finish.
+    TAsync.withAsyncs asking $ \as ->
+        collect (length ris) `finally` (atomically (writeTVar done True) >> mapM_ waitCatch as)
+
+-- | Asks one server. Errors, including 'TimeoutExpired', are returned
+--   as 'Left'. Asynchronous exceptions are thrown again.
+resolve1
+    :: (STM () -> DNS.OneshotResolver) -> ResolveInfo -> Question -> DNS.QueryControls -> STM ()
+    -> IO (Either DNSError DNS.Reply)
+resolve1 rslv ri q@(Question qn qt _) qctl giveUp =
+    (either (Left . context) Right <$> rslv giveUp ri q qctl) `catch` \se ->
+        case fromException se of
+            Just (SomeAsyncException _) -> throwIO se
+            Nothing -> return $ Left $ context $ fromMaybe (NetworkFailure se "") $ fromException se
+  where
+    context e = DNSErrorInfo e $ "query " ++ show qn ++ " " ++ show qt ++ " to " ++ show (rinfoIP ri) ++ "#" ++ show (rinfoPort ri)
 {- FOURMOLU_ENABLE -}
