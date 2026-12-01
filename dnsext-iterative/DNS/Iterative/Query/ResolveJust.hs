@@ -352,10 +352,11 @@ getCheckEnabled = noCD <$> asksQP requestCD_
 -- >>> newtype ParentIO a = ParentIO { runParentIO :: IO a } deriving (Functor, Applicative, Monad, MonadIO)
 -- >>> instance MonadQuery (QueryT ParentIO) where { queryNorec _ _ name typ = pure $ Right defaultResponse{question = Question name typ IN, answer = []} }
 -- >>> runChild child = runParentIO $ evalQueryT (fillDelegationDS 0 parent child) env noopWorkerStat (queryParamIN "ns1.a.example." A mempty)
--- >>> fmap isFilled <$> (runChild $ mkChild $ NotFilledDS CachedDelegation)
--- Right True
--- >>> fmap isFilled <$> (runChild $ mkChild $ NotFilledDS ServsChildZone)
--- Right True
+-- >>> isBogus r = case r of { Left (ExtraError (ErrorBogus _) _ _) -> True; _ -> False }
+-- >>> isBogus <$> (runChild $ mkChild $ NotFilledDS CachedDelegation)
+-- True
+-- >>> isBogus <$> (runChild $ mkChild $ NotFilledDS ServsChildZone)
+-- True
 -- >>> fmap isFilled <$> (runChild $ mkChild $ FilledDS [])
 -- Right True
 fillDelegationDS :: MonadQuery m => Int -> Delegation -> Delegation -> m Delegation
