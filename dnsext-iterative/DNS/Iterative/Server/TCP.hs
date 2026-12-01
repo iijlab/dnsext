@@ -9,8 +9,11 @@ module DNS.Iterative.Server.TCP (
 where
 
 -- GHC packages
-import Control.Concurrent.STM (atomically)
+import Control.Concurrent.STM (atomically, check, readTVar, registerDelay)
+import qualified Control.Exception as E
+import Control.Monad (join)
 import Data.Functor
+import Data.IORef
 
 -- dnsext-utils packages
 import qualified DNS.Log as Log
@@ -22,12 +25,13 @@ import qualified DNS.Do53.Internal as DNS
 
 -- other packages
 import Network.Run.TCP
-import Network.Socket (getPeerName, getSocketName, waitReadSocketSTM)
+import Network.Socket (getPeerName, getSocketName, waitAndCancelReadSocketSTM)
 import qualified Network.Socket.ByteString as Network
 
 -- this package
 import DNS.Iterative.Internal (DNSQuery, FoldResponse, Env (..))
 import DNS.Iterative.Server.Pipeline
+import DNS.Iterative.Server.Stop
 import DNS.Iterative.Server.Types
 import DNS.Iterative.Stats (incStatsTCP53, sessionStatsTCP53)
 
@@ -48,27 +52,42 @@ tcpServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
     name <- socketName s <&> (++ "/tcp")
     let tcpserver =
             withLocationIOE name $
-                runTCPServerWithSocket s go
+                stoppable vc_stop $ \install ->
+                    runTCPServerWithSocketAndSettings
+                        defaultServerSettings{settingsInstallShutdownHandler = install}
+                        s
+                        go
     return [tcpserver]
   where
     maxSize = fromIntegral vc_query_max_size
     tmicro = vc_idle_timeout * 1_000_000
+    ignoreIOE :: E.IOException -> IO ()
+    ignoreIOE _ = pure ()
     go sock = sessionStatsTCP53 (stats_ env) $ do
         mysa <- getSocketName sock
         peersa <- getPeerName sock
         logLn env Log.DEBUG $ "tcp-srv: accept: " ++ show peersa
         let peerInfo = PeerInfoVC peersa
-        -- "cancel" action is not used.
-        -- However, "closeFd" is eventually called.
-        -- It deletes the entry relating to the socket from the table
-        -- of IOManager.
-        (vcSess, toSender, fromX) <- initVcSession (waitReadSocketSTM sock)
-        withVcTimer tmicro (atomically $ enableVcTimeout $ vcTimeout_ vcSess) $ \vcTimer -> do
+        -- A wait for reading never outlives the session.
+        cancelRef <- newIORef $ pure ()
+        let cancelWait = join (readIORef cancelRef) `E.catch` ignoreIOE
+            waitRead = do
+                cancelWait
+                (readable, cancel) <- waitAndCancelReadSocketSTM sock
+                writeIORef cancelRef cancel
+                pure readable
+        (vcSess, toSender, fromX) <- initVcSession waitRead (stopped vc_stop)
+        flip E.finally cancelWait $ withVcTimer tmicro (atomically $ enableVcTimeout $ vcTimeout_ vcSess) $ \vcTimer -> do
             let recv = Network.recv sock
             let onRecv bs = do
                     checkReceived vc_slowloris_size vcTimer bs
                     incStatsTCP53 peersa (stats_ env)
-            let send = getSendVC vcTimer $ \bs _ -> DNS.sendVC (DNS.sendTCP sock) bs
+            -- A send to a peer which stops reading gives up after the idle timeout.
+            let sendTCP bss = do
+                    late <- registerDelay tmicro
+                    Network.sendManyWith sock bss (readTVar late >>= check)
+                        >>= either (\_ -> E.throwIO DNS.GaveUp) return
+                send = getSendVC vcTimer $ \bs _ -> DNS.sendVC sendTCP bs
                 receiver = receiverVCnonBlocking "tcp-recv" env maxSize vcSess peerInfo recv onRecv toCacher
                            $ mkInput mysa toSender TCP synth foldCached foldIterative
                 sender = senderVC "tcp-send" env vcSess send fromX

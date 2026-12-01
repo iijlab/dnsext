@@ -8,6 +8,7 @@ module Main where
 -- GHC
 import Control.Concurrent (killThread, threadDelay)
 import Control.Concurrent.Async (mapConcurrently_, race_)
+import Control.Concurrent.STM (retry)
 import Control.Exception (bracket_, finally)
 import Control.Monad
 import Data.ByteString.Builder
@@ -100,6 +101,8 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
     mix_case <- if cnf_mixed_case_query then Just <$> newConcurrentMixCase else pure Nothing
     (runLogger, putLines, stopLogger, reopenLog0) <- getLogger ruid conf tcache
     (runSSLKeyLogger, putSSLKeyLog, killSSLKeyLogger) <- getSSLKeyLogger ruid conf
+    -- Nothing tells the servers to stop yet.
+    stopper <- Server.newStopper
     --
     let rootpriv = do
             (runWriter, putDNSTAP) <- TAP.new conf putLines
@@ -134,8 +137,8 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
                         }
             --  filled env available
             (sm, killSM) <- ST.newSessionTicketManager' ST.defaultConfig{ST.ticketLifetime = cnf_tls_session_ticket_lifetime}
-            addrs <- mapM (bindServers cnf_dns_addrs) $ trans SynthNone cnf_credentials sm
-            dns64addrs <- mapM (bindServers cnf_dns64_addrs) $ trans SynthDNS64 cnf_dns64_credentials sm
+            addrs <- mapM (bindServers cnf_dns_addrs) $ trans stopper SynthNone cnf_credentials sm
+            dns64addrs <- mapM (bindServers cnf_dns64_addrs) $ trans stopper SynthDNS64 cnf_dns64_credentials sm
             (mas, monInfo) <- Mon.bindMonitor conf env
             asocks <- API.bindAPIs conf
             return (runWriter, env, addrs ++ dns64addrs, mas, monInfo, asocks, killSM)
@@ -144,7 +147,7 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
     -- actions list for threads
     cacherStats <- Server.getWorkerStats cnf_cachers
     workerStats <- Server.getWorkerStats cnf_workers
-    (cachers, workers, toCacher) <- Server.mkPipeline env cacherStats workerStats
+    (cachers, workers, toCacher) <- Server.mkPipeline env cacherStats workerStats retry
     servers <- sequence [(n,sks,) <$> mkserv env toCacher sks | (n, mkserv, sks) <- all_addrs, not (null sks)]
     mng <- getControl env cacherStats workerStats mng0{reopenLog = reopenLog0}
     let srvInfo1 name sas = unwords $ (name ++ ":") : map show sas
@@ -180,8 +183,8 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
             killSM
     threadDelay 500000 -- avoiding address already in use
   where
-    trans synth creds sm =
-        [ (cnf_udp, "bw.udp-srv." ++ st, udpServers udpconf synth, Datagram, cnf_udp_port)
+    trans stopper synth creds sm =
+        [ (cnf_udp, "bw.udp-srv." ++ st, udpServers (udpconf stopper) synth, Datagram, cnf_udp_port)
         , (cnf_tcp, "bw.tcp-srv." ++ st, tcpServers vcconf synth, Stream, cnf_tcp_port)
         , (cnf_h2c, "bw.h2c-srv." ++ st, http2cServers vcconf synth, Stream, cnf_h2c_port)
         , (cnf_h2, "bw.h2-srv." ++ st, http2Servers vcconf synth, Stream, cnf_h2_port)
@@ -202,11 +205,15 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
                 , vc_session_manager = sm
                 , vc_early_data_size = cnf_early_data_size
                 , vc_interface_automatic = cnf_interface_automatic
+                , vc_stop = stopper
+                , vc_drain = \_ -> return False
                 }
     conc = mapConcurrently_ id
-    udpconf =
+    udpconf stopper =
         UdpServerConfig
             { udp_interface_automatic = cnf_interface_automatic
+            , udp_stop = Server.stopped stopper
+            , udp_drain = \_ -> return False
             }
 
 main :: IO ()

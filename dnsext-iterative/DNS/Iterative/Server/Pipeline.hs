@@ -26,7 +26,6 @@ module DNS.Iterative.Server.Pipeline (
     delVcPending,
     showVcPendings,
     nullVcPendings,
-    dequeueVcPendings,
     checkReceived,
     controlledRecvVC,
     receiverVC,
@@ -101,20 +100,30 @@ mkPipeline
     :: Env
     -> [WorkerStatOP]
     -> [WorkerStatOP]
+    -> STM ()
+    -- ^ Succeeding once the cachers and workers are to end, dropping the queued queries.
     -> IO ([IO ()], [IO ()], ToCacher -> IO ())
     -- ^ (worker actions, cacher actions, input to cacher)
-mkPipeline env cacherStats workerStats = do
+mkPipeline env cacherStats workerStats stop = do
     {- limit waiting area on server to constant size -}
     let queueBound = 64
     qr <- newTBQueueIO queueBound
     let toCacher = atomically . writeTBQueue qr
-        fromReceiver = atomically $ readTBQueue qr
+        fromReceiver = takeOrDrop qr
     qw <- newTBQueueIO queueBound
-    let toWorker = atomically . writeTBQueue qw
-        fromCacher = atomically $ readTBQueue qw
+    let toWorker x = do
+            queued <- atomically $ (False <$ stop) `orElse` (True <$ writeTBQueue qw x)
+            unless queued $ vpDelete $ inputPendingOp x
+        fromCacher = takeOrDrop qw
     let cachers = [cacherLogic env cstat fromReceiver toWorker | cstat <- cacherStats]
     let workers = [workerLogic env wstat fromCacher | wstat <- workerStats]
     return (cachers, workers, toCacher)
+  where
+    takeOrDrop q = do
+        r <- atomically $ (Left <$> (stop >> flushTBQueue q)) `orElse` (Right <$> readTBQueue q)
+        case r of
+            Left xs -> Nothing <$ mapM_ (vpDelete . inputPendingOp) xs
+            Right x -> return $ Just x
 
 ----------------------------------------------------------------
 
@@ -153,10 +162,13 @@ logQuery env name (Question qn typ cls) flags eh = do
 
 ----------------------------------------------------------------
 
-cacherLogic :: Env -> WorkerStatOP -> IO FromReceiver -> (ToWorker -> IO ()) -> IO ()
-cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
-    inpBS@Input{..} <- blockingRequest wstat fromReceiver
-    case DNS.decode inputQuery of
+cacherLogic :: Env -> WorkerStatOP -> IO (Maybe FromReceiver) -> (ToWorker -> IO ()) -> IO ()
+cacherLogic env wstat fromReceiver toWorker = handledLoopWhile env "cacher" $
+    blockingRequest wstat fromReceiver >>= maybe (pure False) (\inp -> True <$ cacher inp)
+  where
+  cacher inpBS@Input{..} = do
+    -- A query which will not be answered is not pending any more.
+    flip E.onException (vpDelete inputPendingOp) $ case DNS.decode inputQuery of
         Left e -> do
             logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
             logicDenied env inpBS
@@ -191,24 +203,26 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
 
 ----------------------------------------------------------------
 
-workerLogic :: Env -> WorkerStatOP -> IO FromCacher -> IO ()
-workerLogic env wstat fromCacher = handledLoop env "worker" $ do
-    inp@Input{inputQuery = queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh},..}
-        <- blockingRequest wstat fromCacher
-    let blockingEnqueue_ tag = blockingEnqueue wstat $ "worker: " ++ tag
-    logQuery env "worker" qq qflags qeh
-    contextSetQuery wstat inputDoX qq
-    ex <- inputFoldIterative Left (curry Right) env wstat queryMsg
-    duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
-    updateHistogram_ env duration (stats_ env)
-    case ex of
-        Right (vr, replyMsg) -> do
-            bs <- evaluateEncoded env inp qeh replyMsg
-            mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
-            blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
-            blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
-        Left _e -> logicDenied env inp
-    contextClear wstat
+workerLogic :: Env -> WorkerStatOP -> IO (Maybe FromCacher) -> IO ()
+workerLogic env wstat fromCacher = handledLoopWhile env "worker" $
+    blockingRequest wstat fromCacher >>= maybe (pure False) (\inp -> True <$ worker inp)
+  where
+  worker inp@Input{inputQuery = queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh},..} = do
+    flip E.onException (vpDelete inputPendingOp) $ do
+        let blockingEnqueue_ tag = blockingEnqueue wstat $ "worker: " ++ tag
+        logQuery env "worker" qq qflags qeh
+        contextSetQuery wstat inputDoX qq
+        ex <- inputFoldIterative Left (curry Right) env wstat queryMsg
+        duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
+        updateHistogram_ env duration (stats_ env)
+        case ex of
+            Right (vr, replyMsg) -> do
+                bs <- evaluateEncoded env inp qeh replyMsg
+                mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
+                blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
+                blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
+            Left _e -> logicDenied env inp
+        contextClear wstat
 
 ----------------------------------------------------------------
 
@@ -465,27 +479,27 @@ receiverVCnonBlocking name env lim vcs@VcSession{..} peerInfo recvN onRecv toCac
             toCacher $ mkInput_ bs peerInfo pop ts
 
 receiverLogic
-    :: Env -> SockAddr -> IO (BS, Peer) -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
+    :: Env -> SockAddr -> IO (Maybe (BS, Peer)) -> IO VcPendingOp -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
     -> (forall b . DNSQuery b -> FoldResponse IO b)
     -> (forall b . FoldResponse IO b)
     -> IO ()
 receiverLogic
     env
-    mysa recv toCacher toSender dox synth
+    mysa recv newPending toCacher toSender dox synth
     foldCached foldIterative
     =
-    handledLoop env "receiverUDP" $ void $
-    receiverLogic' env mysa recv toCacher toSender dox synth foldCached foldIterative
+    handledLoopWhile env "receiverUDP" $
+    maybe (pure False) (\x -> True <$ receiverLogic' env mysa (pure x) newPending toCacher toSender dox synth foldCached foldIterative) =<< recv
 
 receiverLogic'
     :: Env
-    -> SockAddr -> IO (BS, Peer) -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
+    -> SockAddr -> IO (BS, Peer) -> IO VcPendingOp -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
     -> (forall b . DNSQuery b -> FoldResponse IO b)
     -> (forall b . FoldResponse IO b)
     -> IO Bool
 receiverLogic'
     env
-    mysa recv toCacher toSender dox synth
+    mysa recv newPending toCacher toSender dox synth
     foldCached foldIterative
     = do
     (bs, peerInfo) <- recv
@@ -493,7 +507,8 @@ receiverLogic'
     if bs == ""
         then return False
         else do
-            toCacher $ mkInput mysa toSender dox synth foldCached foldIterative bs peerInfo noPendingOp ts
+            pending <- newPending
+            toCacher $ mkInput mysa toSender dox synth foldCached foldIterative bs peerInfo pending ts
             return True
 
 noPendingOp :: VcPendingOp
@@ -516,7 +531,8 @@ senderVC
     -> (BS -> Peer -> IO ())
     -> IO FromX
     -> IO VcFinished
-senderVC name env vcs send fromX = loop `E.catch` onError
+senderVC name env vcs send fromX =
+    (loop `E.catch` onError) `E.finally` atomically (writeTVar (vcSenderDone_ vcs) True)
   where
     -- logging async exception intentionally, for not expected `cancel`
     -- SomeException: asynchronous exceptions are re-thrown
@@ -529,14 +545,15 @@ senderVC name env vcs send fromX = loop `E.catch` onError
     step = E.bracket fromX finalize $ \(Output bs _ peerInfo) -> send bs peerInfo
     finalize (Output _ VcPendingOp{..} _) = vpDelete
 
-senderLogic :: Env -> (BS -> Peer -> IO ()) -> IO FromX -> IO ()
+senderLogic :: Env -> (BS -> Peer -> IO ()) -> IO (Maybe FromX) -> IO ()
 senderLogic env send fromX =
-    handledLoop env "senderUDP" $ senderLogic' send fromX
+    handledLoopWhile env "senderUDP" $
+    maybe (pure False) (\x -> True <$ senderLogic' send (pure x)) =<< fromX
 
 senderLogic' :: (BS -> Peer -> IO ()) -> IO FromX -> IO ()
-senderLogic' send fromX = do
-    Output bs _ peerInfo <- fromX
-    send bs peerInfo
+senderLogic' send fromX = E.bracket fromX finalize $ \(Output bs _ peerInfo) -> send bs peerInfo
+  where
+    finalize (Output _ VcPendingOp{..} _) = vpDelete
 
 ----------------------------------------------------------------
 
@@ -567,6 +584,9 @@ data VcSession =
     , vcTimeout_        :: TVar VcTimeout
     -- ^ TimerManager tells timed-out. This is another RX event
     --   but defined independently on EOF to make recording event simpler.
+    , vcStopping_       :: STM ()
+    -- ^ The server is stopping: the queries already received are read and
+    --   answered, and then the session ends as on its idle timeout.
     , vcPendings_       :: TVar VcPendings
     -- ^ A set of jobs. A job is that a request is received but
     --   a response is not sent. This design can take the pipeline
@@ -578,6 +598,8 @@ data VcSession =
     --   WITHOUT IO.
     , vcAllowInput_     :: STM VcAllowInput
     , vcWaitRead_       :: IO (STM VcWaitRead)
+    , vcSenderDone_     :: TVar Bool
+    -- ^ The sender has ended: responses for this session are dropped.
     }
 {- FOURMOLU_ENABLE -}
 
@@ -608,22 +630,27 @@ withVcTimer micro actionTO = bracket (initVcTimer micro actionTO) finalizeVcTime
 
 initVcSession
     :: IO (STM VcWaitRead)
+    -> STM ()
+    -- ^ Succeeding once the server is stopping
     -> IO (VcSession, ToSender -> IO (), IO FromX)
-initVcSession getWaitIn = do
-    (a, b, c, _) <- initVcSession' getWaitIn
+initVcSession getWaitIn stopping = do
+    (a, b, c, _) <- initVcSession' getWaitIn stopping
     pure (a, b, c)
 
 {- FOURMOLU_DISABLE -}
 initVcSession'
     :: IO (STM VcWaitRead)
+    -> STM ()
     -> IO (VcSession, ToSender -> IO (), IO FromX, TBQueue ToSender)
-initVcSession' getWaitIn = do
+initVcSession' getWaitIn vcStopping = do
     vcEof       <- newTVarIO False
     vcTimeout   <- newTVarIO False
     vcPendings  <- newTVarIO Set.empty
     let queueBound = 8 {- limit waiting area per session to constant size -}
     senderQ     <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue senderQ
+    senderDone  <- newTVarIO False
+    let toSender x = atomically $
+            writeTBQueue senderQ x `orElse` (readTVar senderDone >>= check)
         fromX = atomically $ readTBQueue senderQ
         inputThreshold = succ queueBound `quot` 2
         {- allow room for cacher loops and worker loops to write -}
@@ -632,10 +659,12 @@ initVcSession' getWaitIn = do
             VcSession
             { vcEof_            = vcEof
             , vcTimeout_        = vcTimeout
+            , vcStopping_       = vcStopping
             , vcPendings_       = vcPendings
             , vcRespAvail_      = not <$> isEmptyTBQueue senderQ
             , vcAllowInput_     = allowInput
             , vcWaitRead_       = getWaitIn
+            , vcSenderDone_     = senderDone
             }
     pure (result, toSender, fromX, senderQ)
 {- FOURMOLU_ENABLE -}
@@ -661,25 +690,43 @@ nullVcPendings pendings = Set.null <$> atomically (readTVar pendings)
 resetVcTimer :: VcTimer -> IO ()
 resetVcTimer VcTimer{..} = updateTimeout vtManager_ vtKey_ vtMicrosec_
 
-dequeueVcPendings :: TVar VcPendings -> TBQueue ToSender -> IO ()
-dequeueVcPendings pendings senderQ = loop
-  where
-    loop = do
-        nn <- not . Set.null <$> atomically (readTVar pendings)
-        when nn $ do
-            Output _ VcPendingOp{..} _ <- atomically (readTBQueue senderQ)
-            vpDelete
-            when nn loop
-
 waitVcInput :: VcSession -> IO Bool
 waitVcInput VcSession{..} = do
     waitIn <- vcWaitRead_
-    atomically $ do
+    -- Nothing: readable.  Just True: timed out.  Just False: stopping.
+    r <- atomically $ do
         timeout <- readTVar vcTimeout_
-        unless timeout $ do
-            retryUntil =<< vcAllowInput_
-            waitIn
-        return timeout
+        stopping <- (True <$ vcStopping_) <|> pure False
+        if timeout || stopping
+            then return $ Just timeout
+            else do
+                retryUntil =<< vcAllowInput_
+                waitIn
+                return Nothing
+    case r of
+        Nothing -> return False
+        Just True -> return True
+        Just False -> drain waitIn
+  where
+    -- Closing is all the peer is told, so what comes before it is read.
+    drain waitIn = do
+        r <- atomically $ do
+            timeout <- readTVar vcTimeout_
+            if timeout
+                then return $ Just True
+                else
+                    (Nothing <$ ((retryUntil =<< vcAllowInput_) >> waitIn))
+                        <|> (Just False <$ (retryUntil . Set.null =<< readTVar vcPendings_))
+        case r of
+            Nothing -> return False
+            Just True -> return True
+            Just False -> do
+                more <- readableSoon waitIn
+                unless more $ atomically $ enableVcTimeout vcTimeout_
+                return $ not more
+    readableSoon waitIn = do
+        grace <- registerDelay 1000
+        atomically $ (True <$ waitIn) <|> (False <$ (readTVar grace >>= check))
 
 {- FOURMOLU_DISABLE -}
 --   eof       timeout   pending     avail       sender-loop
@@ -736,31 +783,41 @@ mkConnector = do
     (a, b, c, d, _, _) <- mkConnector'
     pure (a, b, c, d)
 
-mkConnector' :: IO (ToSender -> IO (), IO FromX, STM VcRespAvail, STM VcAllowInput, TBQueue ToSender, TVar VcPendings)
+-- | 'mkConnector' for DoH, with the session's pendings and the flag of its
+--   sender's end, after which responses are dropped.
+mkConnector' :: IO (ToSender -> IO (), IO FromX, STM VcRespAvail, STM VcAllowInput, TVar Bool, TVar VcPendings)
 mkConnector' = do
     let queueBound = 8 {- limit waiting area per session to constant size -}
         inputThreshold = succ queueBound `quot` 2
     qs <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue qs
+    senderDone <- newTVarIO False
+    let toSender x = atomically $
+            writeTBQueue qs x `orElse` (readTVar senderDone >>= check)
         fromX = atomically $ readTBQueue qs
     vcPendings <- newTVarIO Set.empty
-    return (toSender, fromX, not <$> isEmptyTBQueue qs, (<= inputThreshold) <$> lengthTBQueue qs, qs, vcPendings)
+    return (toSender, fromX, not <$> isEmptyTBQueue qs, (<= inputThreshold) <$> lengthTBQueue qs, senderDone, vcPendings)
 
 ----------------------------------------------------------------
 
 {- FOURMOLU_DISABLE -}
-handledLoop :: Env -> String -> IO () -> IO ()
-handledLoop env tag body = forever $ handle (\e -> loggingExp env Log.DEBUG tag e >> takeEx e) body
+handledLoopWhile :: Env -> String -> IO Bool -> IO ()
+handledLoopWhile env tag body = loop
   where
+    loop = do
+        continue <- handle (\e -> loggingExp env Log.DEBUG tag e >> takeEx e) body
+        when continue loop
     -- SomeException: asynchronous exceptions are re-thrown
-    takeEx :: SomeException -> IO ()
+    takeEx :: SomeException -> IO Bool
     takeEx e
         | Just (SomeAsyncException _) <- E.fromException e  = throwIO e
-        | otherwise                                         = pure ()
+        | otherwise                                         = pure True
 {- FOURMOLU_ENABLE -}
 
 warnOnError :: Env -> String -> SomeException -> IO ()
-warnOnError env tag e = loggingExp env Log.WARN tag e
+warnOnError env tag e
+    -- Being stopped is no error.
+    | Just (SomeAsyncException _) <- E.fromException e = loggingExp env Log.DEBUG tag e
+    | otherwise = loggingExp env Log.WARN tag e
 
 loggingExp :: Env -> Log.Level -> String -> SomeException -> IO ()
 loggingExp env lv tag (SomeException e) = logLn env lv (tag ++ ": exception: " ++ show e)
