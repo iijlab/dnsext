@@ -44,14 +44,13 @@ library
         dnsext-types,
         dnsext-utils,
         http-types,
-        http2 >=5.4 && <5.5,
-        http2-tls >=0.5.3 && <0.6,
-        http3 >=0.1.2 && <0.2,
+        http2 >=5.5 && <5.6,
+        http2-tls >=0.6 && <0.7,
+        http3 >=0.2 && <0.3,
         iproute,
         network >=3.2.8 && <4.1,
-        quic >=0.3.0 && <0.4,
-        serialise,
-        tls >=2.3.0 && < 2.7
+        quic >=0.4 && <0.5,
+        tls >=2.7 && <2.8
 
     if impl(ghc >=8)
         default-extensions: Strict StrictData
