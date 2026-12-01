@@ -208,7 +208,6 @@ executable clove
         iproute,
         network-run >=0.9 && <0.10,
         stm,
-        time-manager,
         unix,
         unix-time
 

@@ -43,7 +43,7 @@ notify Env{..} mkey dom ip port = withNotified $ do
     now <- currentTime
     ident <- singleGenId
     (out, mrequestMAC) <- asked now ident
-    eanswer <- askUDP notifyTries notifyTimeout ip port out $ taken ident now mrequestMAC
+    eanswer <- askUDP notifyTries notifyTimeout ip port out (taken ident now mrequestMAC) envStop
     case eanswer of
         Left why -> unanswered why
         Right msg

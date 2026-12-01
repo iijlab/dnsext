@@ -2,6 +2,7 @@ module Exception (
     trySync,
     loopLogErr,
     loopLogErrIn,
+    whileLogErrIn,
     handleLogErr,
     handleLogErrIn,
     logSomeErr,
@@ -9,7 +10,9 @@ module Exception (
 ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (STM, atomically, check, orElse, readTVar, registerDelay)
 import qualified Control.Exception as E
+import Control.Monad (unless)
 
 import DNS.Auth.DB
 import DNS.Log
@@ -90,3 +93,20 @@ handleLogErrIn env lvl about def body = do
     case ea of
         Right a -> return a
         Left se -> logSomeErrIn env lvl about se >> return def
+
+-- | 'loopLogErrIn' while the action returns 'True' and clove is not stopping.
+whileLogErrIn :: Env -> Level -> String -> IO Bool -> STM () -> IO ()
+whileLogErrIn env lvl about action stop = loop
+  where
+    loop = do
+        ea <- trySync action
+        case ea of
+            Right True -> loop
+            Right False -> return ()
+            Left se -> do
+                -- A failure from stopping is not logged.
+                stopping <- atomically $ (True <$ stop) `orElse` return False
+                unless stopping $ logSomeErrIn env lvl about se
+                late <- registerDelay retryDelay
+                stopped <- atomically $ (True <$ stop) `orElse` (False <$ (readTVar late >>= check))
+                if stopped then return () else loop
