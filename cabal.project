@@ -9,3 +9,42 @@ packages:
   dnsext-auth
   dnsext-scenario
   dnsext-bowline
+
+-- Not released yet: the libraries which stop their threads by events.
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/quic.git
+  tag: 9e585860f64cc225d539182b55f62980e1fcdff9
+
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/http2.git
+  tag: 84561470ee6efca56f77b07d6ed057bb54b070b0
+
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/http3.git
+  tag: dcf5aba03566a1c0a9f3d686d194686af5ae2b1f
+
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/http2-tls.git
+  tag: ac40b32abb90f15d3b542da0c864ac01f24aaddf
+
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/network-run.git
+  tag: 779c35ea527817acb5bdd3a7b3cd5437301a9b70
+
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/wai.git
+  tag: af59a5e319a3ae019ee3f8a95c3c8259d846c0d7
+  subdir: time-manager warp
+
+-- tls 2.7 (no serialise; encodeSessionData) is not released yet.
+source-repository-package
+  type: git
+  location: https://github.com/haskell-tls/hs-tls.git
+  tag: dabdcc02303fc75e166e3fd663d1b7b038c50ce6
+  subdir: tls tls-session-manager

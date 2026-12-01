@@ -3,12 +3,10 @@
 
 module DNS.DoX.TLS where
 
-import Codec.Serialise
 import Control.Concurrent
 import qualified Control.Exception as E
 import Data.ByteString.Char8 ()
-import qualified Data.ByteString.Lazy as BL
-import Data.Either (rights)
+import qualified Data.ByteString as BS
 import qualified Network.HTTP2.TLS.Client as H2TLS
 import qualified Network.HTTP2.TLS.Internal as H2TLS
 import Network.TLS
@@ -53,12 +51,11 @@ makeSettings ResolveInfo{..} tag = do
             , H2TLS.settingsUseServerNameIndication = False
             , H2TLS.settingsKeyLogger = ractionKeyLog rinfoActions
             , H2TLS.settingsWantSessionResumeList =
-                rights (deserialiseOrFail . BL.fromStrict <$> resInfos)
+                mapMaybe decodeTLSResumption resInfos
             , H2TLS.settingsSessionManager =
                 noSessionManager
                     { sessionEstablish = \sid sd -> do
-                        let bs = BL.toStrict $ serialise (sid, sd)
-                        ractionOnResumptionInfo rinfoActions tag bs
+                        mapM_ (ractionOnResumptionInfo rinfoActions tag) $ encodeTLSResumption sid sd
                         return Nothing
                     }
             , H2TLS.settingsOnServerFinished = \i -> do
@@ -122,3 +119,25 @@ withHandshakeTimeout ResolveInfo{..} action = do
     watch caller up = do
         got <- timeout (ractionTimeoutTime rinfoActions) $ takeMVar up
         when (isNothing got) $ E.throwTo caller TimeoutExpired
+
+----------------------------------------------------------------
+
+-- | The resumption info a DoT connection stores, led by a version byte;
+--   'Nothing' for a session tls cannot encode.
+encodeTLSResumption :: SessionID -> SessionData -> Maybe ByteString
+encodeTLSResumption sid sd = do
+    sdbs <- encodeSessionData sd
+    return $ BS.concat [BS.pack [0, fromIntegral (len `shiftR` 8), fromIntegral (len .&. 0xff)], sid, sdbs]
+  where
+    len = BS.length sid
+
+-- | The inverse of 'encodeTLSResumption'; 'Nothing' for any other format.
+decodeTLSResumption :: ByteString -> Maybe (SessionID, SessionData)
+decodeTLSResumption bs = case BS.unpack (BS.take 3 bs) of
+    [0, h, l] -> do
+        let len = fromIntegral h `shiftL` 8 .|. fromIntegral l
+            (sid, rest) = BS.splitAt len $ BS.drop 3 bs
+        if BS.length sid /= len
+            then Nothing
+            else (,) sid <$> decodeSessionData rest
+    _ -> Nothing

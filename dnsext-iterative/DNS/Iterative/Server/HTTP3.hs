@@ -15,7 +15,6 @@ import DNS.Transport.Types
 -- other packages
 import qualified Network.HTTP3.Server as H3
 import qualified Network.QUIC.Server as QUIC
-import qualified System.TimeManager as T
 
 -- this package
 import DNS.Iterative.Internal (Env (..))
@@ -32,9 +31,9 @@ http3Servers VcServerConfig{..} synth env toCacher ss = do
     -- fixme: withLocationIOE naming
     when vc_interface_automatic $ mapM_ setPktInfo ss
     name <- mapM socketName ss <&> \xs -> show xs ++ "/h3"
-    let http3server = T.withManager (vc_idle_timeout * 1000000) $ \mgr ->
+    let http3server =
             withLocationIOE name $ QUIC.runWithSockets ss sconf $ \conn ->
-                H3.runIO conn (conf mgr)
+                H3.runIO conn H3.defaultConfig
                 $ doHTTP name sbracket incQuery env toCacher H3 synth foldCached foldIterative
     return [http3server]
   where
@@ -42,4 +41,3 @@ http3Servers VcServerConfig{..} synth env toCacher ss = do
     sbracket = sessionStatsDoH3 (stats_ env)
     incQuery inet6 = incStatsDoH3 inet6 (stats_ env)
     sconf = getServerConfig vc_credentials vc_session_manager "h3" (vc_idle_timeout * 1000) env
-    conf mgr = H3.defaultConfig{H3.confTimeoutManager = mgr}
