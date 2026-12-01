@@ -128,7 +128,7 @@ delegationWithCache zone dnskeys dom msg = do
         match rr = rrtype rr `elem` [A, AAAA] && rrname rr `isSubDomainOf` zone && rrname rr `Set.member` nsSet
         nsSet = Set.fromList $ map fst nsps
 
-    unsignedDelegationOrNoData = unsignedDelegationOrNoDataAction zone dnskeys dom A msg
+    unsignedDelegationOrNoData = verifyUnsigned zone dnskeys dom msg
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
@@ -204,6 +204,10 @@ dentryFromCache zone ns = dispatch
                                               (\v4 v6 -> [DEwithAx ns v4 v6])
                                               i4s i6s
 {- FOURMOLU_ENABLE -}
+
+-- | Looking for a proof that the delegation to @dom@ has no DS
+verifyUnsigned :: MonadQuery m => Domain -> [RD_DNSKEY] -> Domain -> DNSMessage -> m [RRset]
+verifyUnsigned zone dnskeys dom msg = unsignedDelegationOrNoDataAction zone dnskeys dom DS msg
 
 {- FOURMOLU_DISABLE -}
 unsignedDelegationOrNoDataAction
