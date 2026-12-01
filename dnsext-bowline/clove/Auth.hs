@@ -65,7 +65,9 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
                     logSomeErr env WARNING se
                     threadDelay recvRetryDelay
                     loop (nerr + 1)
-            Right query -> do
+            -- clove is stopping, or the TCP connection is idle.
+            Right Nothing -> return ()
+            Right (Just query) -> do
                 -- Failing to answer one query must never take the
                 -- server down either.
                 more <- handleLogErr env WARNING True $ go query
