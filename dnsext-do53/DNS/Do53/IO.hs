@@ -2,23 +2,33 @@
 
 module DNS.Do53.IO (
     openTCP,
+    openTCPWith,
 
     -- * Receiving DNS messages
     recvTCP,
+    recvTCPWith,
     recvVC,
     makeRecvVC,
 
     -- * Sending pre-encoded messages
     sendTCP,
+    sendTCPWith,
     sendVC,
 
     -- * Misc
     makeAddrInfo,
+
+    -- * Giving up
+    GaveUp (..),
+    orGaveUp,
+    withDeadline,
 )
 where
 
+import Control.Concurrent.STM (STM, atomically, orElse)
 import qualified Control.Exception as E
 import DNS.Do53.Imports
+import DNS.ThreadAsync (deadlineSTM)
 import DNS.Do53.Types
 import DNS.Types hiding (Seconds)
 import DNS.Types.Decode (decodeVCLength)
@@ -28,7 +38,9 @@ import Network.Socket (
     AddrInfo (..),
     Family (..),
     SocketType (..),
+    close,
     connect,
+    connectWith,
     defaultProtocol,
     openSocket,
  )
@@ -45,6 +57,17 @@ openTCP a p = do
     sock <- openSocket ai
     connect sock $ addrAddress ai
     return sock
+
+-- | Like 'openTCP', but connecting gives up when the 'STM' action succeeds.
+--   In that case, the socket is closed and 'Left' is returned.
+openTCPWith :: IP -> PortNumber -> STM a -> IO (Either a Socket)
+openTCPWith a p giveUp = do
+    let ai = makeAddrInfo a p
+    E.bracketOnError (openSocket ai) close $ \sock -> do
+        r <- connectWith sock (addrAddress ai) giveUp
+        case r of
+            Left x -> close sock >> return (Left x)
+            Right () -> return $ Right sock
 
 makeAddrInfo :: IP -> PortNumber -> AddrInfo
 makeAddrInfo a p =
@@ -118,6 +141,10 @@ recvVCwith lim recvN = do
 recvTCP :: Socket -> IO BS
 recvTCP sock = recv sock 2048
 
+-- | Like 'recvTCP', but throws 'GaveUp' when the 'STM' action succeeds.
+recvTCPWith :: Socket -> STM () -> IO BS
+recvTCPWith sock giveUp = orGaveUp $ NSB.recvWith sock 2048 giveUp
+
 ----------------------------------------------------------------
 
 -- | Send a single encoded 'DNSMessage' over VC.  An explicit length is
@@ -134,3 +161,29 @@ sendVC writev bs = do
 -- | Sending data to a TCP socket.
 sendTCP :: Socket -> [BS] -> IO ()
 sendTCP = NSB.sendMany
+
+-- | Like 'sendTCP', but throws 'GaveUp' when the 'STM' action succeeds.
+sendTCPWith :: Socket -> [BS] -> STM () -> IO ()
+sendTCPWith sock bss giveUp = orGaveUp $ NSB.sendManyWith sock bss giveUp
+
+----------------------------------------------------------------
+
+-- | Thrown when an operation gives up on an 'STM' action.
+--   'withDeadline' catches it.
+data GaveUp = GaveUp deriving (Show)
+
+instance E.Exception GaveUp
+
+-- | Throws 'GaveUp' if the operation gave up, that is, returned 'Left'.
+orGaveUp :: IO (Either a b) -> IO b
+orGaveUp io = io >>= either (\_ -> E.throwIO GaveUp) return
+
+-- | Runs the action with an 'STM' action which succeeds after the given
+--   microseconds. Returns 'Nothing' if the deadline passes, like
+--   'System.Timeout.timeout'. A 'GaveUp' from another 'STM' action is rethrown.
+withDeadline :: Int -> (STM () -> IO a) -> IO (Maybe a)
+withDeadline us action = do
+    giveUp <- deadlineSTM us
+    (Just <$> action giveUp) `E.catch` \GaveUp -> do
+        late <- atomically $ (True <$ giveUp) `orElse` return False
+        if late then return Nothing else E.throwIO GaveUp
