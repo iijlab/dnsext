@@ -49,7 +49,8 @@ peerOf sa = maybe (show sa) (show . fst) $ fromSockAddr sa
 -- >>> :set -XOverloadedStrings
 -- >>> import qualified Control.Exception as E
 -- >>> import Network.Socket (SockAddr (..))
--- >>> let env = Env $ \_ _ _ -> return ()
+-- >>> import Control.Concurrent.STM (retry)
+-- >>> let env = Env (\_ _ _ -> return ()) retry
 -- >>> keys <- loadTSIGKeys env "/nonexistent"
 -- >>> let query = encode $ makeQuery 1 $ Question "example." A IN
 -- >>> :{

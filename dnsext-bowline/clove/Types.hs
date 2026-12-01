@@ -141,6 +141,9 @@ type ZoneAlist = [(Domain, IORef Zone)]
 
 data Env = Env
     { envPutLines :: PutLines IO
+    , envStop :: STM ()
+    -- ^ Succeeds once clove is stopping.  Queries to upstreams and
+    --   secondaries give up on it.
     }
 
 -- | What a log line is about, for a server which holds several zones:
@@ -213,7 +216,8 @@ type Seal = DNSMessage -> ByteString
 data Proto = Proto
     { recvQuery :: IO (Maybe (ByteString, SockAddr))
     -- ^ 'Nothing' when the peer has closed the connection between
-    --   messages.
+    --   messages, once clove is stopping, or when the connection has
+    --   been idle for tcp-client-timeout.
     , sendReply :: SockAddr -> ByteString -> IO ()
     , allowAXFR :: SockAddr -> Sender -> DNSMessage -> ZoneAlist -> IO Transfer
     , protoName :: String
@@ -227,9 +231,9 @@ data Proto = Proto
     --   transport limits it at all.
     , duringTransfer :: IO () -> IO ()
     -- ^ Handing a zone over, which is not governed by the same clock as
-    --   waiting for a query: see 'Network.Run.TCP.Timeout' and the
-    --   note on the TCP server.  Identity where no zone is ever handed
-    --   over, which is every transport but TCP.
+    --   waiting for a query: see the note on the TCP server.  Identity
+    --   where no zone is ever handed over, which is every transport but
+    --   TCP.
     , transferSlot :: IO (Maybe (IO ()))
     -- ^ Room to hand a zone over, and the action which gives the room
     --   back.  'Nothing' when as many transfers are already going on as

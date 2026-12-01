@@ -1,7 +1,10 @@
 module Net where
 
+import Control.Applicative ((<|>))
+import Control.Concurrent.STM (STM)
 import qualified Control.Exception as E
 import Control.Monad (when)
+import DNS.Do53.Internal (orGaveUp, withDeadline)
 import DNS.Types.Decode (decodeVCLength)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -19,7 +22,6 @@ import Data.IP (
 import qualified Data.List.NonEmpty as NE
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
-import System.Timeout (timeout)
 
 serverSocket :: PortNumber -> HostName -> IO Socket
 serverSocket pn addr = serverResolve pn addr >>= openSock
@@ -77,21 +79,23 @@ askUDP
     -- ^ the question, encoded
     -> (BS.ByteString -> Either String a)
     -- ^ what to make of an answer, or why it is not one
+    -> STM ()
+    -- ^ throws 'GaveUp' when this succeeds
     -> IO (Either String a)
-askUDP tries tmo ip port out take_ = E.bracket (openUDP ip port) close ask
+askUDP tries tmo ip port out take_ stop = E.bracket (openUDP ip port) close ask
   where
     ask sock = do
         why <- newIORef "no answer"
-        let waiting = do
-                bs <- NSB.recv sock 2048
+        let waiting giveUp = do
+                bs <- orGaveUp $ NSB.recvWith sock 2048 giveUp
                 case take_ bs of
                     Right a -> return a
-                    Left w -> writeIORef why w >> waiting
+                    Left w -> writeIORef why w >> waiting giveUp
             go n
                 | n <= 0 = Left <$> readIORef why
                 | otherwise = do
                     _ <- NSB.send sock out
-                    ma <- timeout tmo waiting
+                    ma <- withDeadline tmo $ \late -> waiting (late <|> stop)
                     maybe (go (n - 1)) (return . Right) ma
         go tries
 
@@ -127,42 +131,46 @@ vcLimitMax = 65535
 --
 --   'Nothing' when the peer has closed the connection between messages,
 --   which is how a peer that has finished ends it.
+--   It throws 'DNS.Do53.Internal.GaveUp' when the 'STM' action
+--   succeeds.
 --
 -- >>> :set -XOverloadedStrings
 -- >>> import Network.Socket.ByteString (sendAll)
 -- >>> (a, b) <- socketPair AF_UNIX Stream defaultProtocol
 -- >>> sendAll a "\x00\x01x\x00\x02" >> close a
--- >>> recvMessage 512 b ""
+-- >>> import Control.Concurrent.STM (retry)
+-- >>> recvMessageWith 512 b "" retry
 -- Just ("x","\NUL\STX")
--- >>> E.try (recvMessage 512 b "\NUL\STX") :: IO (Either IOError (Maybe (ByteString, ByteString)))
+-- >>> E.try (recvMessageWith 512 b "\NUL\STX" retry) :: IO (Either IOError (Maybe (ByteString, ByteString)))
 -- Left user error (the connection closed in mid message)
 -- >>> (c, d) <- socketPair AF_UNIX Stream defaultProtocol
 -- >>> close c
--- >>> recvMessage 512 d ""
+-- >>> recvMessageWith 512 d "" retry
 -- Nothing
-recvMessage :: Int -> Socket -> ByteString -> IO (Maybe (ByteString, ByteString))
-recvMessage lim sock rest0
+recvMessageWith
+    :: Int -> Socket -> ByteString -> STM () -> IO (Maybe (ByteString, ByteString))
+recvMessageWith lim sock rest0 giveUp
     | BS.null rest0 = do
-        bs <- NSB.recv sock 2048
+        bs <- orGaveUp $ NSB.recvWith sock 2048 giveUp
         if BS.null bs then return Nothing else Just <$> message bs
     | otherwise = Just <$> message rest0
   where
     message rest = do
-        (lenbs, rest1) <- recvExactly 2 sock rest
+        (lenbs, rest1) <- recvExactly 2 sock rest giveUp
         let len = decodeVCLength lenbs
         when (len > lim) $
             E.throwIO $
                 userError $
                     "message of " ++ show len ++ " bytes is over the limit of " ++ show lim
-        recvExactly len sock rest1
+        recvExactly len sock rest1 giveUp
 
-recvExactly :: Int -> Socket -> ByteString -> IO (ByteString, ByteString)
-recvExactly n sock rest0 = go [rest0] (BS.length rest0)
+recvExactly :: Int -> Socket -> ByteString -> STM () -> IO (ByteString, ByteString)
+recvExactly n sock rest0 giveUp = go [rest0] (BS.length rest0)
   where
     go acc len
         | len >= n = return $ BS.splitAt n $ BS.concat $ reverse acc
         | otherwise = do
-            bs <- NSB.recv sock $ max 2048 (n - len)
+            bs <- orGaveUp $ NSB.recvWith sock (max 2048 (n - len)) giveUp
             if BS.null bs
                 then E.throwIO $ userError "the connection closed in mid message"
                 else go (bs : acc) (len + BS.length bs)

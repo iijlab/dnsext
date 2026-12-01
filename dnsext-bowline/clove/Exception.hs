@@ -1,15 +1,16 @@
 module Exception (
     trySync,
-    loopLogErr,
-    loopLogErrIn,
+    whileLogErrIn,
+    isStopping,
     handleLogErr,
     handleLogErrIn,
     logSomeErr,
     logSomeErrIn,
 ) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (STM, atomically, check, orElse, readTVar, registerDelay)
 import qualified Control.Exception as E
+import Control.Monad (unless)
 
 import DNS.Auth.DB
 import DNS.Log
@@ -48,25 +49,6 @@ logSomeErrIn env lvl about se = envPutLines env lvl Nothing [about ++ describe s
         | Just (AuthException str) <- E.fromException e = str
         | otherwise = show e
 
--- | Repeating an action for ever.  Any synchronous exception is logged
---   and the action is tried again after a pause.  Catching 'IOError'
---   alone is not enough here: an 'AuthException' from the database or an
---   'E.ErrorCall' from a partial function would escape and take the
---   whole server down with it.
-loopLogErr :: Env -> Level -> IO () -> IO ()
-loopLogErr env lvl = loopLogErrIn env lvl ""
-
--- | 'loopLogErr' saying what the failures are about.
-loopLogErrIn :: Env -> Level -> String -> IO () -> IO ()
-loopLogErrIn env lvl about action = loop
-  where
-    loop = do
-        ea <- trySync action
-        case ea of
-            Right () -> return ()
-            Left se -> logSomeErrIn env lvl about se >> threadDelay retryDelay
-        loop
-
 -- | Running an action, logging any synchronous exception and returning
 --   the given value instead.
 handleLogErr
@@ -90,3 +72,30 @@ handleLogErrIn env lvl about def body = do
     case ea of
         Right a -> return a
         Left se -> logSomeErrIn env lvl about se >> return def
+
+-- | Repeats an action while it returns 'True' and clove is not stopping.
+--   A synchronous exception is logged, with what it is about, and the
+--   action is tried again after a pause.  Catching 'IOError' alone is
+--   not enough here.  An 'AuthException' from the database or an
+--   'E.ErrorCall' from a partial function would escape and take the
+--   whole server down with it.
+whileLogErrIn :: Env -> Level -> String -> IO Bool -> IO ()
+whileLogErrIn env lvl about action = loop
+  where
+    stop = envStop env
+    loop = do
+        ea <- trySync action
+        case ea of
+            Right True -> loop
+            Right False -> return ()
+            Left se -> do
+                -- A failure caused by stopping is not logged.
+                stopping <- isStopping stop
+                unless stopping $ logSomeErrIn env lvl about se
+                late <- registerDelay retryDelay
+                stopped <- atomically $ (True <$ stop) `orElse` (False <$ (readTVar late >>= check))
+                if stopped then return () else loop
+
+-- | Whether the 'STM' action has succeeded, without waiting for it.
+isStopping :: STM () -> IO Bool
+isStopping stop = atomically $ (True <$ stop) `orElse` return False
