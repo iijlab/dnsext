@@ -211,7 +211,8 @@ unsignedDelegationOrNoDataAction
     => Domain -> [RD_DNSKEY]
     -> Domain -> TYPE -> DNSMessage
     -> m [RRset]
-unsignedDelegationOrNoDataAction zone dnskeys qname_ qtype_ msg = nsec
+unsignedDelegationOrNoDataAction _             []   _      _      _   = pure []
+unsignedDelegationOrNoDataAction zone dnskeys@(_:_) qname_ qtype_ msg = nsec
   where
     nsec  = Verify.nsecWithValid   dnskeys rankedAuthority msg nullNSEC invalidK nsecK
     nullNSEC = nsec3
