@@ -23,7 +23,6 @@ module DNS.Log (
 ) where
 
 -- GHC packages
-import Control.Concurrent
 import Control.Concurrent.STM
 import qualified Control.Exception as E
 import Control.Monad (when)
@@ -167,45 +166,53 @@ makeHandleLogger qsize getM open close loggerLevel k = do
     outFh <- open'
     colorize <- hSupportsANSIColor outFh
     inQ <- newTBQueueIO qsize
-    mvar <- newEmptyMVar
-    let ops =
+    done <- newEmptyTMVarIO
+    dead <- newTVarIO False
+    stopped <- newTVarIO False
+    -- Writing gives up once the logger has died or been told to stop.
+    let write x = writeTBQueue inQ x `orElse` ((||) <$> readTVar dead <*> readTVar stopped >>= check)
+        ops =
             Ops
-                { putLinesSTM = putLinesSTM_ colorize inQ
-                , putLines = putLinesIO_ colorize inQ
-                , reopenLogger = reopen colorize inQ
+                { putLinesSTM = putLinesSTM_ colorize write
+                , putLines = putLinesIO_ colorize write
+                , reopenLogger = reopen colorize write
                 }
         lowOps =
             LowOps
-                { runLogger = run inQ mvar outFh
-                , stopLogger = stop inQ mvar
+                { runLogger = run inQ done outFh `E.finally` atomically (writeTVar dead True)
+                , stopLogger = stop inQ done dead stopped
                 }
     k ops lowOps
   where
-    stop inQ mvar = do
-        atomically $ writeTBQueue inQ $ \bk _ _ -> bk
-        takeMVar mvar
+    -- A logger which has died, or has not ended in a second, is not waited for.
+    stop inQ done dead stopped = do
+        atomically $ writeTVar stopped True
+        late <- registerDelay 1000000
+        let given = (readTVar dead >>= check) `orElse` (readTVar late >>= check)
+        atomically $ writeTBQueue inQ (\bk _ _ -> bk) `orElse` given
+        atomically $ takeTMVar done `orElse` given
 
-    reopen colorize inQ = do
-        putLinesIO_ colorize inQ INFO Nothing ["re-opening log."]
-        atomically $ writeTBQueue inQ $ \_ rk _ -> rk
+    reopen colorize write = do
+        putLinesIO_ colorize write INFO Nothing ["re-opening log."]
+        atomically $ write $ \_ rk _ -> rk
 
     putLinesSTM_ = putLines_ (pure id) id
     putLinesIO_ = putLines_ getM atomically
 
-    putLines_ getM' toM colorize inQ lv ~color ~xs
+    putLines_ getM' toM colorize write lv ~color ~xs
         | colorize = withColor color
         | otherwise = withColor Nothing
       where
         withColor ~c = when (loggerLevel <= lv) $ do
             mdfy <- getM'
-            toM $ writeTBQueue inQ $ \_ _ ck -> ck c (map mdfy xs)
+            toM $ write $ \_ _ ck -> ck c (map mdfy xs)
 
     -- An IO error drops only the lines it was for; the logger keeps draining the queue.
-    run inQ mvar = loop . Just
+    run inQ done = loop . Just
       where
         loop mfh = do
             me <- atomically (readTBQueue inQ)
-            let close' = mapM_ (trySync . close) mfh >> putMVar mvar ()
+            let close' = mapM_ (trySync . close) mfh >> atomically (putTMVar done ())
                 reopen' = mapM_ (trySync . close) mfh >> trySync open' >>= loop
             me close' reopen' $ \c xs -> mapM_ (\fh -> trySync $ logit fh c xs) mfh >> loop mfh
 
