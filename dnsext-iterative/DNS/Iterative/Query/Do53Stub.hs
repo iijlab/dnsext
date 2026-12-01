@@ -5,11 +5,11 @@ module DNS.Iterative.Query.Do53Stub where
 
 -- GHC packages
 import Control.Concurrent (myThreadId)
-import Control.Exception (SomeException (..), bracket, fromException, throwIO)
+import Control.Concurrent.STM
+import Control.Exception (Exception, SomeException (..), bracket, fromException, throwIO)
 import qualified Control.Exception as E
 import qualified Data.ByteString as BS
 import qualified Data.List.NonEmpty as NE
-import System.Timeout (timeout)
 
 -- dnsext-types
 import DNS.Types
@@ -53,29 +53,45 @@ tryDNS ~tag action =
         | otherwise                                  = throwIO se
 {- FOURMOLU_ENABLE -}
 
-timeoutDNS' :: String -> Int -> IO a -> IO a
-timeoutDNS' tag micro action = maybe (throwIO $ DNSErrorInfo TimeoutExpired tag) pure =<< timeout micro action
+-- | Giving up on a query at its deadline, reported as 'TimeoutExpired'.
+data Deadline = Deadline deriving Show
+
+instance Exception Deadline
+
+-- | The query gives up at the deadline, or once the given 'STM' succeeds.
+--   A negative time is no deadline.
+timeoutDNS' :: String -> Int -> (STM () -> IO a) -> STM () -> IO a
+timeoutDNS' tag micro action giveUp0 = do
+    deadline <-
+        if micro < 0
+            then return retry
+            else (\late -> check =<< readTVar late) <$> registerDelay micro
+    action (deadline <|> giveUp0) `E.catch` \Deadline -> throwIO $ DNSErrorInfo TimeoutExpired tag
+
+orDeadline :: IO (Either () a) -> IO a
+orDeadline io = either (\_ -> throwIO Deadline) return =<< io
 
 ----------------------------------------------------------------
 
 {- FOURMOLU_DISABLE -}
 -- | A resolver using UDP and TCP.
 --   fallback once for NoEDNS case
-udpTcpResolver1 :: OneshotResolver
-udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
+--   Giving up once the given 'STM' succeeds, as at the deadline.
+udpTcpResolver1 :: STM () -> OneshotResolver
+udpTcpResolver1 giveUp0 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ \giveUp -> do
     WStats.setThreadId ractionBlockingStat =<< myThreadId
-    er1 <- udpGetResponse1 ri q qctl0
-    dispatch qctl0 er1 $ Just $ \qctl1 -> do
-        er2 <- udpGetResponse1 ri q qctl1
-        dispatch qctl1 er2 Nothing
+    er1 <- udpGetResponse1 giveUp ri q qctl0
+    dispatch giveUp qctl0 er1 $ Just $ \qctl1 -> do
+        er2 <- udpGetResponse1 giveUp ri q qctl1
+        dispatch giveUp qctl1 er2 Nothing
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
-    timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
-    dispatch _qctl (Left e) _                       = return (Left e)
-    dispatch  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) mayNoEDNS
-        | casesResp q ident msg (\_ -> True) False  = tcpResolver1 ri q qctl
+    timeout' act = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime act giveUp0
+    dispatch _ _qctl (Left e) _                     = return (Left e)
+    dispatch giveUp qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) mayNoEDNS
+        | casesResp q ident msg (\_ -> True) False  = tcpResolver1 giveUp ri q qctl
         | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
-        | trunCation (flags msg)                    = tcpResolver1 ri q qctl
+        | trunCation (flags msg)                    = tcpResolver1 giveUp ri q qctl
         | otherwise                                 = return (Right rply)
       where
         askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
@@ -91,9 +107,9 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
 --   - ignoring rinfoUDPRetry
 --   - no fallback for NoEDNS case
 udpGetResponse1
-    :: ResolveInfo -> Question -> QueryControls
+    :: STM () -> ResolveInfo -> Question -> QueryControls
     -> IO (Either DNSError (Identifier, Reply))
-udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = tryDNS qtag $ do
+udpGetResponse1 giveUp ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = tryDNS qtag $ do
     logNoShort qtag
     go qctl0
   where
@@ -107,8 +123,8 @@ udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0
     -- Using only one socket and the same identifier.
     go qctl = bracket open close_ $ \sock -> do
         ractionSetSockOpt sock
-        let send bs = sblockingIO sock "send" (NSB.send sock bs)
-            recv = sblockingIO sock "recv" (NSB.recv sock 2048)
+        let send bs = sblockingIO sock "send" (orDeadline $ NSB.sendWith sock bs giveUp)
+            recv = sblockingIO sock "recv" (orDeadline $ NSB.recvWith sock 2048 giveUp)
         ident <- ractionGenId
         sendQueryRecvAnswer ident qctl send recv
 
@@ -147,7 +163,7 @@ udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0
         addr <- NE.head <$> getAddrInfo (Just hints) (Just host) (Just port)
         E.bracketOnError (openSocket addr) close_ $ \s -> do
             let sa = addrAddress addr
-            sblockingIO s "connect" (connect s sa)
+            sblockingIO s "connect" (orDeadline $ connectWith s sa giveUp)
             return s
 
     close_ s = sblockingIO s "close" (close s)
@@ -158,9 +174,9 @@ udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0
 --   - ignoring rinfoUDPRetry
 --   - no fallback for NoEDNS case
 --   - raise on mismatch responses
-udpResolver1 :: OneshotResolver
-udpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}, ..} q qctl0 = do
-    udpGetResponse1 ri q qctl0 >>= either (return . Left) go
+udpResolver1 :: STM () -> OneshotResolver
+udpResolver1 giveUp ri@ResolveInfo{rinfoActions = ResolveActions{..}, ..} q qctl0 = do
+    udpGetResponse1 giveUp ri q qctl0 >>= either (return . Left) go
   where
     errLogs e s = ["udpResolver1: mismatch error: " ++ "e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
     go (ident, rply@Reply{replyDNSMessage = msg}) = do
@@ -170,20 +186,20 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}, ..} q qctl0 = do
 
 {- FOURMOLU_DISABLE -}
 -- | A resolver using TCP.
-tcpResolver1 :: OneshotResolver
-tcpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl =
+tcpResolver1 :: STM () -> OneshotResolver
+tcpResolver1 giveUp ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl =
     -- Using a fresh connection
     bracket open close_ $ \sock -> do
         ractionSetSockOpt sock
-        let send bs = sendVC (\xs -> sblockingIO sock "sendTCP" $ sendTCP sock xs) bs
-            recv = recvVC rinfoVCLimit $ sblockingIO sock "recvTCP" $ recvTCP sock
+        let send bs = sendVC (\xs -> sblockingIO sock "sendTCP" $ orDeadline $ NSB.sendManyWith sock xs giveUp) bs
+            recv = recvVC rinfoVCLimit $ sblockingIO sock "recvTCP" $ orDeadline $ NSB.recvWith sock 2048 giveUp
         vcResolver1 tag send recv ri q qctl
   where
     tag = nameTag ri "TCP"
     blockingIO n = raBlockingIO ra ("tcp-rslv." ++ n ++ ": " ++ fromNameTag tag)
     sblockingIO sock n action = withSockBucket sock $ \sbucket ->
         blockingIO (n ++ "." ++ show sock ++ "." ++ show sbucket) action
-    open = blockingIO "openTCP" (openTCP rinfoIP rinfoPort)
+    open = blockingIO "openTCP" (orDeadline $ openTCPWith rinfoIP rinfoPort giveUp)
     close_ s = sblockingIO s "close" (close s)
 {- FOURMOLU_ENABLE -}
 
