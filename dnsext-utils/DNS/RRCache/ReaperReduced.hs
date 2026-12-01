@@ -27,11 +27,13 @@ module DNS.RRCache.ReaperReduced (
 )
 where
 
-import Control.Concurrent (ThreadId, killThread, threadDelay)
-import Control.Exception (mask_)
+import Control.Concurrent (forkIOWithUnmask)
+import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, orElse, readTVar, registerDelay, writeTVar)
+import Control.Monad (unless)
+import Control.Exception (finally, mask_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 
-import qualified DNS.ThreadStats as TStat
+import GHC.Conc (labelThread)
 
 data ReaperSettings workload = ReaperSettings
     { reaperAction :: IO (workload -> Maybe workload)
@@ -63,7 +65,8 @@ data Reaper workload = Reaper
     -- ^ Stopping the reaper thread if exists.
     --   The current workload is returned.
     , reaperKill :: IO ()
-    -- ^ Killing the reaper thread immediately if exists.
+    -- ^ Stopping the cache reaper without waiting for its next round.
+    --   Returns once the reaper has ended.
     }
 
 -- | State of reaper.
@@ -80,13 +83,17 @@ mkReaper :: ReaperSettings workload -> IO (Reaper workload)
 mkReaper settings@ReaperSettings{..} = do
     stateRef <- newIORef NoReaper
     lookupRef <- newIORef NoReaper {- only allowed after reduced thunk pointer -}
-    tidRef <- newIORef Nothing
+    stopVar <- newTVarIO False
+    -- The number of the running reaper threads.
+    running <- newTVarIO (0 :: Int)
     return
         Reaper
-            { reaperUpdate = update settings stateRef lookupRef tidRef
+            { reaperUpdate = update settings stateRef lookupRef stopVar running
             , reaperRead = readRef lookupRef
             , reaperStop = stop stateRef
-            , reaperKill = kill tidRef
+            , reaperKill = do
+                atomically $ writeTVar stopVar True
+                atomically $ readTVar running >>= check . (== 0)
             }
   where
     readRef lookupRef = do
@@ -97,27 +104,23 @@ mkReaper settings@ReaperSettings{..} = do
     stop stateRef = atomicModifyIORef' stateRef $ \case
         NoReaper -> (NoReaper, reaperEmpty)
         Workload x -> (Workload reaperEmpty, x)
-    kill tidRef = do
-        mtid <- readIORef tidRef
-        case mtid of
-            Nothing -> return ()
-            Just tid -> killThread tid
 
 update
     :: ReaperSettings workload
     -> IORef (State workload)
     -> IORef (State workload)
-    -> IORef (Maybe ThreadId)
+    -> TVar Bool
+    -> TVar Int
     -> (workload -> workload)
     -> IO ()
-update settings@ReaperSettings{..} stateRef lookupRef tidRef modifyWL =
+update settings@ReaperSettings{..} stateRef lookupRef stopVar running modifyWL =
     mask_ $ do
         next <- atomicModifyIORef' stateRef modify
         next
   where
     modify NoReaper =
         let thunk = Workload (modifyWL reaperEmpty)
-         in (thunk, writeIORef lookupRef thunk *> spawn settings stateRef lookupRef tidRef)
+         in (thunk, writeIORef lookupRef thunk *> spawn settings stateRef lookupRef stopVar running)
     modify (Workload wl) =
         let thunk = Workload (modifyWL wl)
          in (thunk, writeIORef lookupRef thunk)
@@ -126,23 +129,28 @@ spawn
     :: ReaperSettings workload
     -> IORef (State workload)
     -> IORef (State workload)
-    -> IORef (Maybe ThreadId)
+    -> TVar Bool
+    -> TVar Int
     -> IO ()
-spawn settings stateRef lookupRef tidRef = do
-    tid <- TStat.forkIO "bw.rrcache-reaper" $ reaper settings stateRef lookupRef tidRef
-    writeIORef tidRef $ Just tid
+spawn settings stateRef lookupRef stopVar running = do
+    atomically $ modifyTVar' running (+ 1)
+    tid <- forkIOWithUnmask $ \unmask ->
+        unmask (reaper settings stateRef lookupRef stopVar) `finally` atomically (modifyTVar' running (subtract 1))
+    labelThread tid "bw.rrcache-reaper"
 
 reaper
     :: ReaperSettings workload
     -> IORef (State workload)
     -> IORef (State workload)
-    -> IORef (Maybe ThreadId)
+    -> TVar Bool
     -> IO ()
-reaper settings@ReaperSettings{..} stateRef lookupRef tidRef = do
-    threadDelay reaperDelay
-    prune <- reaperAction
-    next <- atomicModifyIORef' stateRef (checkPrune prune)
-    next
+reaper settings@ReaperSettings{..} stateRef lookupRef stopVar = do
+    late <- registerDelay reaperDelay
+    stopped <- atomically $ (True <$ (readTVar stopVar >>= check)) `orElse` (False <$ (readTVar late >>= check))
+    unless stopped $ do
+        prune <- reaperAction
+        next <- atomicModifyIORef' stateRef (checkPrune prune)
+        next
   where
     checkPrune _ NoReaper = error "Control.Reaper.reaper: unexpected NoReaper (1)"
     checkPrune prune current@(Workload wl) = case mayWl' of
@@ -150,7 +158,7 @@ reaper settings@ReaperSettings{..} stateRef lookupRef tidRef = do
             ( current
             , do
                 callback
-                reaper settings stateRef lookupRef tidRef
+                reaper settings stateRef lookupRef stopVar
             )
         Just wl'
             -- If there is no job, reaper is terminated.
@@ -159,7 +167,6 @@ reaper settings@ReaperSettings{..} stateRef lookupRef tidRef = do
                 , do
                     callback
                     writeIORef lookupRef NoReaper
-                    writeIORef tidRef Nothing
                 )
             -- If there are jobs, carry them out.
             | otherwise ->
@@ -168,7 +175,7 @@ reaper settings@ReaperSettings{..} stateRef lookupRef tidRef = do
                     , do
                         callback
                         writeIORef lookupRef thunk
-                        reaper settings stateRef lookupRef tidRef
+                        reaper settings stateRef lookupRef stopVar
                     )
       where
         mayWl' = prune wl
