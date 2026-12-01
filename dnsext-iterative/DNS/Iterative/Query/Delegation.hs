@@ -267,15 +267,15 @@ unsignedDelegationOrNoDataAction zone dnskeys@(_:_) qname_ qtype_ msg = nsec
         wildcardNoData     rs  = SEC.wildcardNoDataNSEC3      zone rs qname_ qtype_
         noData             rs  = SEC.noDataNSEC3              zone rs qname_ qtype_
 
-    nullK = noverify "no NSEC/NSEC3 records" $> []
+    {- RFC 4035 Sec 5.2, RFC 5155 Sec 8.9 -}
+    nullK = failed $ "no NSEC/NSEC3 records: " ++ traceInfo
     invalidK s = failed $ "invalid NSEC/NSEC3: " ++ traceInfo ++ " : " ++ s
-    noWitnessK s =noverify ("nsec witness not found: " ++ traceInfo ++ " : " ++ s) $> []
+    noWitnessK s = failed $ "nsec witness not found: " ++ traceInfo ++ " : " ++ s
     resultK  w rrsets _ = success w *> winfo (showWitness w) $> rrsets
 
     success w = putLog (Just Green) $ "nsec verification success - " ++ witnessInfo w
     winfo wi = putLog (Just Cyan) $ unlines $ map ("  " ++) wi
-    noverify s = putLog (Just Yellow) $ "nsec no verification - " ++ s
-    failed s = putLog (Just Red) ( "nsec verification failed - " ++ s) *> throwDnsError DNS.ServerFailure
+    failed s = Verify.bogusError $ "nsec verification failed - " ++ s
 
     putLog color s = clogLn Log.DEMO color s
 
