@@ -9,3 +9,10 @@ packages:
   dnsext-auth
   dnsext-scenario
   dnsext-bowline
+
+-- warp with http2 5.5 is not released yet (yesodweb/wai#1182).
+source-repository-package
+  type: git
+  location: https://github.com/kazu-yamamoto/wai.git
+  tag: 800b16b5c449a5914f90ef947561bf3c80ddced6
+  subdir: warp
