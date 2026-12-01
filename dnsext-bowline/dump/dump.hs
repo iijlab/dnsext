@@ -1,7 +1,7 @@
 -- % sudo -u unbound dump <sock_path>
 module Main where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkFinally)
 import Control.Monad (forever, void)
 import Network.Socket
 import System.Environment (getArgs)
@@ -29,4 +29,5 @@ main = do
     loop lsock = forever $ do
         (sock, _) <- accept lsock
         let conf = Config True True
-        void $ forkIO $ reader sock conf (pPrint . decodeDnstap)
+        -- The reader does not close the socket.
+        void $ forkFinally (reader sock conf (pPrint . decodeDnstap)) (\_ -> close sock)

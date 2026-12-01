@@ -7,10 +7,12 @@ module Main where
 
 -- GHC
 import Control.Concurrent (killThread, threadDelay)
-import Control.Concurrent.Async (mapConcurrently_, race_)
-import Control.Concurrent.STM (retry)
-import Control.Exception (bracket_, finally)
+import Control.Concurrent.Async (mapConcurrently_, race_, waitCatch, waitCatchSTM)
+import Control.Concurrent.STM
+import Control.Exception (bracket_, finally, throwIO)
 import Control.Monad
+import Data.List (partition)
+import Data.Maybe (isNothing)
 import Data.ByteString.Builder
 import Data.Functor
 import qualified Data.IORef as I
@@ -21,6 +23,7 @@ import System.Environment (getArgs, lookupEnv)
 import System.IO (BufferMode (..), IOMode (AppendMode), hClose, hSetBuffering, openFile)
 import System.IO.Error (tryIOError)
 import System.Posix (Handler (Catch), UserID, getRealUserID, installHandler, setEffectiveGroupID, setEffectiveUserID, sigHUP)
+import System.Timeout (timeout)
 import Text.Printf (printf)
 
 -- dnsext-* deps
@@ -36,6 +39,7 @@ import qualified DNS.ThreadStats as TStat
 import qualified DNS.Types as DNS
 import DNS.Types.Internal (TYPE (..))
 import Network.Socket hiding (close)
+import qualified Network.Socket as NS
 import qualified Network.TLS.SessionTicket as ST
 
 -- this package
@@ -64,26 +68,62 @@ run ruid readConfig = do
     (ri, nkSuccess, nkFailure, kSuccess, kFailure) <- newReloadInfo $ Server.getTime tcache
     let rsuccess = \case Reload -> nkSuccess; KeepCache -> kSuccess
         rfailure = \case Reload -> nkFailure; KeepCache -> kFailure
-    go tcache Nothing ri (\m -> m{reloadSuccess = rsuccess, reloadFailure = rfailure}) conf
+    go tcache Nothing ri (\m -> m{reloadSuccess = rsuccess, reloadFailure = rfailure}) conf [] (return ())
   where
-    go tcache mcache ri um conf = do
+    -- A reload starts the next generation as soon as this one hands over
+    -- its sockets, and lets this one finish its sessions meanwhile.
+    go tcache mcache ri um conf inherited waitOlder = do
         mng <- um <$> newControl readConfig
         gcache <- maybe (getCache tcache conf) return mcache
         void $ installHandler sigHUP (Catch $ reloadCmd mng KeepCache () ()) Nothing -- reloading with cache on SIGHUP
-        runConfig tcache gcache mng ri ruid conf
-        ctl <- getCommandAndClear mng
+        pool <- I.newIORef inherited
+        handed <- newEmptyTMVarIO
+        closing <- I.newIORef (return ())
+        -- How long a generation may take to end: graceful-shutdown-timeout,
+        -- resolve-timeout and a margin.
+        let cap = (cnf_graceful_shutdown_timeout conf + 2) * 1000000 + cnf_resolve_timeout conf
+            inherit key = I.atomicModifyIORef' pool $ \ks -> (filter ((/= key) . fst) ks, lookup key ks)
+            -- Sockets handed over but not taken are closed once the older generations end.
+            bound = do
+                unused <- I.atomicModifyIORef' pool ([],)
+                closer <- TAsync.async "bw.close-unused" $ waitOlder >> mapM_ (NS.close . snd) unused
+                I.writeIORef closing $ void $ waitCatch closer
+        gen <- TAsync.async "bw.generation" $
+            runConfig tcache gcache mng ri ruid conf inherit bound (atomically . putTMVar handed)
+        r <- atomically $ (Right <$> takeTMVar handed) `orElse` (Left <$> waitCatchSTM gen)
+        socks <- case r of
+            Right socks -> return socks
+            -- This generation failed; the older ones still finish before the exit.
+            Left (Left e) -> timeout cap waitOlder >> throwIO e
+            Left (Right ()) -> return []
+        let waitThis = do
+                atomically (waitCatchSTM gen) >>= either (putStrLn . ("generation: " ++) . show) return
+                join $ I.readIORef closing
+            waitAll = waitOlder >> waitThis
+        ctl <- getCommand mng
         case ctl of
-            Quit -> putStrLn "\nQuiting..." -- fixme
+            Quit -> do
+                putStrLn "\nQuiting..." -- fixme
+                done <- timeout cap waitAll
+                when (isNothing done) $ putStrLn "graceful shutdown: a generation did not end; exiting"
             Reload1 rconf -> do
                 putStrLn "\nReloading..." -- fixme
-                stopCache $ gcacheRRCacheOps gcache
-                go tcache Nothing ri um rconf
+                stopping <- TAsync.async "bw.stop-cache" $ waitThis >> stopCache (gcacheRRCacheOps gcache)
+                go tcache Nothing ri um rconf socks $ waitOlder >> void (waitCatch stopping)
             KeepCache1 rconf -> do
                 putStrLn "\nReloading with the current cache..." -- fixme
-                go tcache (Just gcache) ri um rconf
+                go tcache (Just gcache) ri um rconf socks waitAll
 
-runConfig :: TimeCache -> GlobalCache -> Control -> [(String, IO Int64)] -> UserID -> Config -> IO ()
-runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = do
+-- | Identifies a socket handed from one generation to the next.
+type SockKey = (SocketType, SockAddr)
+
+-- | One generation of bowline's servers.  It takes sockets over from the
+--   previous generation, reports when everything is bound, and hands its
+--   sockets to the next generation once it is told to stop.
+runConfig
+    :: TimeCache -> GlobalCache -> Control -> [(String, IO Int64)] -> UserID -> Config
+    -> (SockKey -> IO (Maybe Socket)) -> IO () -> ([(SockKey, Socket)] -> IO ()) -> IO ()
+runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} inherit bound handOver = do
     -- Setup
     let check_for_v6_ns
             | cnf_disable_v6_ns = pure True
@@ -101,8 +141,9 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
     mix_case <- if cnf_mixed_case_query then Just <$> newConcurrentMixCase else pure Nothing
     (runLogger, putLines, stopLogger, reopenLog0) <- getLogger ruid conf tcache
     (runSSLKeyLogger, putSSLKeyLog, killSSLKeyLogger) <- getSSLKeyLogger ruid conf
-    -- Nothing tells the servers to stop yet.
     stopper <- Server.newStopper
+    -- The sockets the next generation takes, known once this one is told to stop.
+    wantedRef <- I.newIORef Nothing
     --
     let rootpriv = do
             (runWriter, putDNSTAP) <- TAP.new conf putLines
@@ -137,17 +178,20 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
                         }
             --  filled env available
             (sm, killSM) <- ST.newSessionTicketManager' ST.defaultConfig{ST.ticketLifetime = cnf_tls_session_ticket_lifetime}
-            addrs <- mapM (bindServers cnf_dns_addrs) $ trans stopper SynthNone cnf_credentials sm
-            dns64addrs <- mapM (bindServers cnf_dns64_addrs) $ trans stopper SynthDNS64 cnf_dns64_credentials sm
-            (mas, monInfo) <- Mon.bindMonitor conf env
+            addrs <- zipWithM (bindServers inherit) (trans stopper wantedRef SynthNone cnf_credentials sm) =<< listenAddrs putStrLn conf cnf_dns_addrs
+            dns64addrs <- zipWithM (bindServers inherit) (trans stopper wantedRef SynthDNS64 cnf_dns64_credentials sm) =<< listenAddrs putStrLn conf cnf_dns64_addrs
+            (mas, monInfo) <- Mon.bindMonitor inherit conf env
             asocks <- API.bindAPIs conf
             return (runWriter, env, addrs ++ dns64addrs, mas, monInfo, asocks, killSM)
     -- recover root-privilege to bind network-port and to access private-key on reloading
     (runWriter, env, all_addrs, mas, monInfo, asocks, killSM) <- withRoot ruid conf rootpriv
+    bound
+    ownSocks <- mapM keyed $ concat [sks | (_, _, sks) <- all_addrs] ++ map fst mas
     -- actions list for threads
     cacherStats <- Server.getWorkerStats cnf_cachers
     workerStats <- Server.getWorkerStats cnf_workers
-    (cachers, workers, toCacher) <- Server.mkPipeline env cacherStats workerStats retry
+    pipelineStop <- newTVarIO False
+    (cachers, workers, toCacher) <- Server.mkPipeline env cacherStats workerStats (readTVar pipelineStop >>= check)
     servers <- sequence [(n,sks,) <$> mkserv env toCacher sks | (n, mkserv, sks) <- all_addrs, not (null sks)]
     mng <- getControl env cacherStats workerStats mng0{reopenLog = reopenLog0}
     let srvInfo1 name sas = unwords $ (name ++ ":") : map show sas
@@ -155,43 +199,99 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
     monitor <- monitors <$> mapM (\(n, _mk, sks) -> srvInfo1 n <$> mapM getSocketName sks) all_addrs
     -- Run
     gcacheSetLogLn putLines
-    tidW <- maybe [] (:[]) <$> runWriter
+    stopWriter <- runWriter
     runLogger
     runSSLKeyLogger
-    tidA <- zipWithM (\i s -> TStat.forkIO ("bw.webapi-srv." ++ show i) $ API.run mng s) [1 :: Int ..] asocks
+    apis <- forM (zip [1 :: Int ..] asocks) $ \(i, s) -> do
+        stop <- newEmptyTMVarIO
+        done <- newEmptyTMVarIO
+        tid <- TStat.forkIO ("bw.webapi-srv." ++ show i) $
+            API.run mng (atomically . putTMVar stop) s `finally` atomically (putTMVar done ())
+        return (tid, stop, done)
+    let -- The web API is gone before the next generation binds its addresses.
+        stopAPIs = do
+            sequence_ [join $ atomically $ takeTMVar stop `orElse` (return () <$ readTMVar done) | (_, stop, done) <- apis]
+            sequence_ [atomically $ readTMVar done | (_, _, done) <- apis]
+        -- On any way out, the web API is given a second to end.
+        endAPIs = do
+            late <- registerDelay 1000000
+            let expired = readTVar late >>= check
+            forM_ apis $ \(tid, stop, done) -> do
+                join $ atomically $ takeTMVar stop `orElse` (return () <$ (readTMVar done `orElse` expired))
+                ended <- atomically $ (True <$ readTMVar done) `orElse` (False <$ expired)
+                unless ended $ killThread tid
     let withNum name xs = zipWith (\i x -> (name ++ printf "%4d" i, x)) [1 :: Int ..] xs
-    let concServer =
+    let concPipeline =
             conc
                 [ TAsync.concurrentlyList_ (withNum "bw.cacher" cachers)
                 , TAsync.concurrentlyList_ (withNum "bw.worker" workers)
-                , TAsync.concurrentlyList_ [(n, as) | (n, _sks, ass) <- servers, as <- ass]
                 ]
+        concServer = TAsync.concurrentlyList_ [(n, serve n ass `finally` release sks) | (n, sks, ass) <- servers]
+        serve n ass = TAsync.concurrentlyList_ [(n, as) | as <- ass]
+        -- A UDP socket the next generation does not take is closed as soon as
+        -- its server ends, so that it does not keep the queries to its address.
+        release sks = I.readIORef wantedRef >>= \case
+            Nothing -> return ()
+            Just wanted ->
+                mapM_ NS.close [s | ((st, sa), s) <- ownSocks, s `elem` sks, st == Datagram, (st, sa) `notElem` wanted]
     {- Advisedly separating 'dumper' thread from Async thread-tree
        - Keep the 'dumper' thread alive until the end for debugging purposes
        - Not to be affected by issued `cancel` to thread-tree
-       The 'dumper' thread separated by forkIO automatically terminates
-       when the 'main' thread ends, so there's no need for cleanup.          -}
-    sequence_ [TStat.forkIO "bw.dumper" (TStat.dumper $ putLines Log.SYSTEM Nothing) | cnf_threads_dumper]
-    {- `monitor` is empty,
-        when `monitor-stdio` is `False` and `monitor-addrs` is `null`. -}
-    (if null monitor then concServer else race_ concServer (conc monitor))
+       - Stopped and waited for in the teardown of its generation             -}
+    dumperDone <- newTVarIO False
+    dumperEnded <- newTVarIO $ not cnf_threads_dumper
+    let dumper = TStat.dumper (putLines Log.SYSTEM Nothing) (readTVar dumperDone >>= check)
+    sequence_ [TStat.forkIO "bw.dumper" (dumper `finally` atomically (writeTVar dumperEnded True)) | cnf_threads_dumper]
+    -- Queries received before the stop are answered, and two generations
+    -- never read one socket at once.
+    let stopServers = do
+            atomically $ waitQuit mng0
+            wanted <- getCommand mng0 >>= \case
+                Quit -> return []
+                Reload1 c -> listenKeys c
+                KeepCache1 c -> listenKeys c
+            I.writeIORef wantedRef $ Just wanted
+            Server.stopAll stopper
+        handOver' = conc [conc monitor, stopServers] >> stopAPIs >> passOn
+        -- Listening sockets the next generation does not take are closed, freeing their addresses.
+        passOn = I.readIORef wantedRef >>= mapM_ (\wanted -> do
+            let (given, rest) = partition ((`elem` wanted) . fst) ownSocks
+            mapM_ (NS.close . snd) $ filter ((== Stream) . fst . fst) rest
+            handOver given)
+        -- Sessions not finished within graceful-shutdown-timeout are cut.
+        cutOff = do
+            atomically $ Server.stopped stopper
+            threadDelay $ cnf_graceful_shutdown_timeout * 1000000
+            putLines Log.WARN Nothing ["graceful shutdown: cut after " ++ show cnf_graceful_shutdown_timeout ++ " s"]
+        -- A query still being resolved is given resolve-timeout to end.
+        stopPipeline = atomically (writeTVar pipelineStop True) >> threadDelay cnf_resolve_timeout
+    race_ concPipeline (conc [concServer `race_` cutOff, handOver'] >> stopPipeline)
         -- Teardown
         `finally` do
-            mapM_ killThread $ tidA ++ tidW
+            endAPIs
+            atomically $ writeTVar dumperDone True
+            stopWriter
             killSSLKeyLogger
             stopLogger
+            -- The thread dumper has ended when the generation ends.
+            atomically $ readTVar dumperEnded >>= check
             killSM
-    threadDelay 500000 -- avoiding address already in use
   where
-    trans stopper synth creds sm =
-        [ (cnf_udp, "bw.udp-srv." ++ st, udpServers (udpconf stopper) synth, Datagram, cnf_udp_port)
-        , (cnf_tcp, "bw.tcp-srv." ++ st, tcpServers vcconf synth, Stream, cnf_tcp_port)
-        , (cnf_h2c, "bw.h2c-srv." ++ st, http2cServers vcconf synth, Stream, cnf_h2c_port)
-        , (cnf_h2, "bw.h2-srv." ++ st, http2Servers vcconf synth, Stream, cnf_h2_port)
-        , (cnf_h3, "bw.h3-srv." ++ st, http3Servers vcconf synth, Datagram, cnf_h3_port)
-        , (cnf_tls, "bw.tls-srv." ++ st, tlsServers vcconf synth, Stream, cnf_tls_port)
-        , (cnf_quic, "bw.quic-srv." ++ st, quicServers vcconf synth, Datagram, cnf_quic_port)
-        ]
+    keyed s = do
+        st <- getSocketType s
+        sa <- getSocketName s
+        return ((st, sa), s)
+    trans stopper wantedRef synth creds sm =
+        -- In the order of 'serverPorts'.
+        map (\(name, servers) -> (name ++ st, servers))
+            [ ("bw.udp-srv.", udpServers (udpconf stopper wantedRef) synth)
+            , ("bw.tcp-srv.", tcpServers vcconf synth)
+            , ("bw.h2c-srv.", http2cServers vcconf synth)
+            , ("bw.h2-srv.", http2Servers vcconf synth)
+            , ("bw.h3-srv.", http3Servers vcconf synth)
+            , ("bw.tls-srv.", tlsServers vcconf synth)
+            , ("bw.quic-srv.", quicServers vcconf synth)
+            ]
       where
         st = case synth of
                  SynthNone -> "nn"
@@ -206,14 +306,18 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
                 , vc_early_data_size = cnf_early_data_size
                 , vc_interface_automatic = cnf_interface_automatic
                 , vc_stop = stopper
-                , vc_drain = \_ -> return False
+                , vc_drain = notTaken wantedRef
                 }
     conc = mapConcurrently_ id
-    udpconf stopper =
+    -- Whether none of the sockets is taken by the next generation.
+    notTaken wantedRef ss = I.readIORef wantedRef >>= \case
+        Nothing -> return False
+        Just wanted -> all ((`notElem` wanted) . fst) <$> mapM keyed ss
+    udpconf stopper wantedRef =
         UdpServerConfig
             { udp_interface_automatic = cnf_interface_automatic
-            , udp_stop = Server.stopped stopper
-            , udp_drain = \_ -> return False
+            , udp_stop = stopped stopper
+            , udp_drain = notTaken wantedRef . (: [])
             }
 
 main :: IO ()
@@ -231,15 +335,40 @@ main = do
 
 ----------------------------------------------------------------
 
-bindServers
-    :: [HostName]
-    -> (Bool, String, a, SocketType, PortNumber)
-    -> IO (String, a, [Socket])
-bindServers _ (False, n, a, _, _) = return (n, a, [])
-bindServers hosts (True, n, a, socktype, port) = do
-    as <- ainfosSkipError putStrLn socktype port hosts
-    (n,a,) <$> mapM openBind as
+-- | Whether each server runs, and on which socket type and port.
+serverPorts :: Config -> [(Bool, SocketType, PortNumber)]
+serverPorts Config{..} =
+    [ (cnf_udp, Datagram, cnf_udp_port)
+    , (cnf_tcp, Stream, cnf_tcp_port)
+    , (cnf_h2c, Stream, cnf_h2c_port)
+    , (cnf_h2, Stream, cnf_h2_port)
+    , (cnf_h3, Datagram, cnf_h3_port)
+    , (cnf_tls, Stream, cnf_tls_port)
+    , (cnf_quic, Datagram, cnf_quic_port)
+    ]
+
+-- | The addresses of each server in 'serverPorts', none for one turned off.
+listenAddrs :: (String -> IO ()) -> Config -> [HostName] -> IO [[AddrInfo]]
+listenAddrs logLn conf hosts = forM (serverPorts conf) $ \(on, sty, port) ->
+    if on then ainfosSkipError logLn sty port hosts else return []
+
+-- | The sockets a configuration binds for its servers and monitors.
+listenKeys :: Config -> IO [SockKey]
+listenKeys conf@Config{..} = do
+    srvs <- mapM (listenAddrs quiet conf) [cnf_dns_addrs, cnf_dns64_addrs]
+    mons <- Mon.monitorAddrs quiet conf
+    return [(addrSocketType ai, addrAddress ai) | ai <- concat (concat srvs) ++ mons]
   where
+    quiet _ = return ()
+
+bindServers
+    :: (SockKey -> IO (Maybe Socket))
+    -> (String, a)
+    -> [AddrInfo]
+    -> IO (String, a, [Socket])
+bindServers inherit (n, a) as = (n,a,) <$> mapM takeOrBind as
+  where
+    takeOrBind ai = maybe (openBind ai) return =<< inherit (addrSocketType ai, addrAddress ai)
     openBind ai@AddrInfo{addrAddress = sa} = withLocationIOE (show sa ++ "/" ++ n) $ do
         s <- openSocket ai
         setSocketOption s ReuseAddr 1
