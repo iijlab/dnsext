@@ -4,6 +4,7 @@ module DNS.ThreadAsync where
 import GHC.Conc.Sync (labelThread)
 
 -- base
+import Control.Concurrent.STM (STM, check, readTVar, registerDelay, retry)
 import Control.Monad
 
 -- async
@@ -68,3 +69,10 @@ concurrentlyList_ = void . concurrentlyList
 raceList ps = withAsyncs ps Async.waitAny
 
 raceList_ = void . raceList
+
+-- | An 'STM' action which succeeds after the given microseconds.
+-- A negative time never succeeds.
+deadlineSTM :: Int -> IO (STM ())
+deadlineSTM us
+    | us < 0 = pure retry
+    | otherwise = (\v -> readTVar v >>= check) <$> registerDelay us
