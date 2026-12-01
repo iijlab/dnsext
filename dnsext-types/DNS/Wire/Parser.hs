@@ -172,7 +172,7 @@ failParser = E.throwIO . DecodeError
 
 runParserAt :: EpochTime -> Parser a -> ByteString -> Either DNSError a
 runParserAt t parser inp =
-    unsafeDupablePerformIO $ E.handle handler parse
+    unsafeDupablePerformIO $ E.handleJust syncOnly handler parse
   where
     parse = withReadBuffer inp $ \rbuf -> do
         ref <- newIORef $ initialState t
@@ -180,10 +180,12 @@ runParserAt t parser inp =
         left <- remainingSize rbuf
         when (left /= 0) $ failParser "excess input"
         return $ Right ret
-    -- SomeException: asynchronous exceptions are re-thrown
+    -- An asynchronous exception, such as stopping the resolver, is not a decode error.
+    syncOnly se
+        | Just (E.SomeAsyncException _) <- E.fromException se = Nothing
+        | otherwise = Just se
     handler se@(E.SomeException e)
         | Just (DecodeError msg) <- E.fromException se = return $ Left $ DecodeError msg
-        | Just (E.SomeAsyncException _) <- E.fromException se = E.throwIO se
         | otherwise = return $ Left $ DecodeError $ "incomplete input: " ++ show e
 
 runParser :: Parser a -> ByteString -> Either DNSError a
