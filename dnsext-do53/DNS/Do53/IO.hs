@@ -2,6 +2,7 @@
 
 module DNS.Do53.IO (
     openTCP,
+    openTCPWith,
 
     -- * Receiving DNS messages
     recvTCP,
@@ -14,9 +15,15 @@ module DNS.Do53.IO (
 
     -- * Misc
     makeAddrInfo,
+
+    -- * Giving up
+    GaveUp (..),
+    orGaveUp,
+    withDeadline,
 )
 where
 
+import Control.Concurrent.STM (STM, atomically, check, orElse, readTVar, registerDelay, retry)
 import qualified Control.Exception as E
 import DNS.Do53.Imports
 import DNS.Do53.Types
@@ -28,7 +35,9 @@ import Network.Socket (
     AddrInfo (..),
     Family (..),
     SocketType (..),
+    close,
     connect,
+    connectWith,
     defaultProtocol,
     openSocket,
  )
@@ -45,6 +54,17 @@ openTCP a p = do
     sock <- openSocket ai
     connect sock $ addrAddress ai
     return sock
+
+-- | 'openTCP' which the caller can give up on while it connects.  The
+--   socket is closed when it gives up.
+openTCPWith :: IP -> PortNumber -> STM a -> IO (Either a Socket)
+openTCPWith a p giveUp = do
+    let ai = makeAddrInfo a p
+    E.bracketOnError (openSocket ai) close $ \sock -> do
+        r <- connectWith sock (addrAddress ai) giveUp
+        case r of
+            Left x -> close sock >> return (Left x)
+            Right () -> return $ Right sock
 
 makeAddrInfo :: IP -> PortNumber -> AddrInfo
 makeAddrInfo a p =
@@ -128,3 +148,28 @@ sendVC writev bs = do
 -- | Sending data to a TCP socket.
 sendTCP :: Socket -> [BS] -> IO ()
 sendTCP = NSB.sendMany
+
+----------------------------------------------------------------
+
+-- | Thrown where an operation gives up on an 'STM' action, and caught by
+--   'withDeadline'.
+data GaveUp = GaveUp deriving (Show)
+
+instance E.Exception GaveUp
+
+-- | Throwing 'GaveUp' for the 'Left' of an operation which gave up.
+orGaveUp :: IO (Either a b) -> IO b
+orGaveUp io = io >>= either (\_ -> E.throwIO GaveUp) return
+
+-- | Running the action with an 'STM' action which succeeds at the deadline
+--   in microseconds.  'Nothing' if it gave up there, as 'System.Timeout.timeout'
+--   answers; giving up on any other 'STM' action is thrown again.
+withDeadline :: Int -> (STM () -> IO a) -> IO (Maybe a)
+withDeadline us action = do
+    giveUp <-
+        if us < 0
+            then return retry
+            else (\late -> readTVar late >>= check) <$> registerDelay us
+    (Just <$> action giveUp) `E.catch` \GaveUp -> do
+        late <- atomically $ (True <$ giveUp) `orElse` return False
+        if late then return Nothing else E.throwIO GaveUp
