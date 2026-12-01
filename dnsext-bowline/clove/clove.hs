@@ -3,13 +3,15 @@
 
 module Main where
 
-import Control.Concurrent (forkIO)
+import Control.Applicative ((<|>))
+import Control.Concurrent (forkFinally, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.Async (concurrently_)
+import Control.Concurrent.STM hiding (retry)
 import qualified Control.Exception as E
 import Control.Monad
 import DNS.Do53.Internal
 import qualified Data.ByteString as BS
-import Network.Run.TCP.Timeout
+import Network.Run.TCP
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory
@@ -17,9 +19,7 @@ import System.Environment (getArgs, getProgName)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (LineBuffering), IOMode (AppendMode), hClose, hPutStrLn, hSetBuffering, openFile, stderr)
 import System.IO.Error (ioeGetErrorString, isFullError, isUserError)
-import System.Posix (Handler (Catch), epochTime, installHandler, sigHUP)
-import qualified System.TimeManager as T
-import System.Timeout (timeout)
+import System.Posix (Handler (Catch), epochTime, installHandler, sigHUP, sigINT, sigTERM)
 
 import DNS.Auth.Algorithm
 import DNS.Auth.DB (ZoneCheck (..))
@@ -71,7 +71,25 @@ main = reportingError $ do
         -- writing into a file nobody can find any more.
         let onHUP = sequence_ (map zoneWakeUp zones) >> reopenLog
         void $ installHandler sigHUP (Catch onHUP) Nothing
-        mapM_ (void . forkIO . syncZone env) zonerefs
+        -- SIGINT and SIGTERM stop clove: it exits once the servers and
+        -- zone refresh and retry have ended.
+        stopping <- newTVarIO False
+        stopActs <- newIORef []
+        let stop = readTVar stopping >>= check
+            onStop = do
+                atomically $ writeTVar stopping True
+                mapM_ zoneWakeUp zones
+                readIORef stopActs >>= sequence_
+            -- For the TCP servers, which network-run stops.
+            installStop act = do
+                atomicModifyIORef' stopActs $ \acts -> (act : acts, ())
+                stopped <- readTVarIO stopping
+                when stopped act
+        mapM_ (\sig -> installHandler sig (Catch onStop) Nothing) [sigINT, sigTERM]
+        dones <- forM zonerefs $ \zoneref -> do
+            done <- newEmptyMVar
+            _ <- forkFinally (syncZone env{envStop = stop} zoneref stop) (\_ -> putMVar done ())
+            return done
         -- AXFR servers: TCP
         -- Counted across every address clove listens on, not once per
         -- address: a limit which each listener kept for itself would
@@ -87,14 +105,15 @@ main = reportingError $ do
                     , tcpTransfers = transfers
                     , tcpSeldom = seldom
                     }
-            as = map (tcpServer env keys zoneAlist (show cnf_tcp_port) tcpConf) cnf_tcp_addrs
+            as = map (tcpServer env keys zoneAlist (show cnf_tcp_port) tcpConf stop installStop) cnf_tcp_addrs
         -- Authoritative servers: UDP
         ss <- mapM (serverSocket cnf_udp_port) cnf_udp_addrs
-        let cs = map (udpServer env keys zoneAlist) ss
+        let cs = map (udpServer env keys zoneAlist stop) ss
         -- Run servers
         case as ++ cs of
             [] -> die "no address to listen on: set tcp-addrs and/or udp-addrs"
             servers -> foldr1 concurrently_ servers
+        mapM_ takeMVar dones
 
 ----------------------------------------------------------------
 
@@ -155,14 +174,14 @@ die msg = do
 --   signal handler to call.
 withLogger :: Config -> (Env -> IO () -> IO a) -> IO a
 withLogger Config{..} body
-    | not cnf_log = body Env{envPutLines = \_ _ _ -> return ()} (return ())
+    | not cnf_log = body Env{envPutLines = \_ _ _ -> return (), envStop = check False} (return ())
     | otherwise = case cnf_log_file of
         Nothing -> withStdLogger name Stdout level toEnv
         Just file -> withHandleLogger name (pure id) (open file) hClose level toEnv
   where
     name = "clove logger"
     level = cnf_log_level
-    toEnv Ops{..} = body Env{envPutLines = putLines} reopenLogger
+    toEnv Ops{..} = body Env{envPutLines = putLines, envStop = check False} reopenLogger
     open file = do
         h <- openFile file AppendMode
         hSetBuffering h LineBuffering
@@ -170,12 +189,12 @@ withLogger Config{..} body
 
 ----------------------------------------------------------------
 
-udpServer :: Env -> TSIGKeys -> ZoneAlist -> Socket -> IO ()
-udpServer env keys zoneAlist s = Auth.server env keys proto zoneAlist
+udpServer :: Env -> TSIGKeys -> ZoneAlist -> STM () -> Socket -> IO ()
+udpServer env keys zoneAlist stop s = Auth.server env keys proto zoneAlist
   where
     proto =
         Proto
-            { recvQuery = NSB.recvFrom s 2048
+            { recvQuery = either (const Nothing) Just <$> NSB.recvFromWith s 2048 stop
             , sendReply = \sa bs -> void $ NSB.sendTo s bs sa
             , allowAXFR = \_ _ _ _ -> return TransferRefused
             , protoName = "UDP"
@@ -221,7 +240,7 @@ tcpMessageLimit = 32 * 1024
 tcpDrainTimeout :: Int
 tcpDrainTimeout = 30 * 1000
 
--- | Handing a zone over, with the idle timeout of the connection out
+-- | Handing a zone over, with the idle deadline of the connection out
 --   of the way and a limit of its own in its place.
 --
 --   'tcpClientTimeout' is how long to wait for the peer to say
@@ -237,22 +256,47 @@ tcpDrainTimeout = 30 * 1000
 --   zone, not because anything was lost but because the connection
 --   looked idle for thirty seconds while a single send was blocked.
 --
---   So the clock is stopped for as long as the zone is going out, and
---   what bounds the transfer instead is how long the whole of it may
+--   So the idle deadline is set aside for as long as the zone is going
+--   out, and what bounds the transfer instead is how long the whole of it may
 --   take.  Something has to: a peer which asks for a zone and then
 --   stops reading altogether would otherwise hold a thread for ever.
 --   That is transfer-time-limit, an hour by default, which is long
 --   enough for a zone of a few megabytes to reach a peer on a very poor
 --   link and short enough to be a limit.
-handingOver :: Int -> T.Handle -> IO () -> IO ()
-handingOver limit alive body = do
-    done <- E.bracket_ (T.pause alive) (T.resume alive) $ timeout (limit * 1000000) body
+handingOver :: Int -> Deadline -> IO () -> IO ()
+handingOver limit deadline body = do
+    done <- E.try $ E.bracket_ (setDeadline deadline limit) (tickle deadline) body
     case done of
-        Just () -> pure ()
-        Nothing ->
+        Right () -> pure ()
+        Left GaveUp ->
             E.throwIO $
                 userError $
                     "transfer unfinished after transfer-time-limit of " ++ show limit ++ " seconds"
+
+-- | When an idle TCP connection is given up on (tcp-client-timeout);
+--   none for zero seconds or less.
+data Deadline = Deadline (TVar (TVar Bool)) Int
+
+newDeadline :: Int -> IO Deadline
+newDeadline secs = do
+    late <- delayed secs
+    ref <- newTVarIO late
+    return $ Deadline ref secs
+
+expired :: Deadline -> STM ()
+expired (Deadline ref _) = readTVar ref >>= readTVar >>= check
+
+-- | Putting the deadline off by the idle timeout.
+tickle :: Deadline -> IO ()
+tickle (Deadline ref secs) = delayed secs >>= atomically . writeTVar ref
+
+setDeadline :: Deadline -> Int -> IO ()
+setDeadline (Deadline ref _) secs = delayed secs >>= atomically . writeTVar ref
+
+delayed :: Int -> IO (TVar Bool)
+delayed secs
+    | secs <= 0 = newTVarIO False
+    | otherwise = registerDelay $ secs * 1000000
 
 -- | What the configuration says about connections and the transfers
 --   over them.
@@ -297,11 +341,14 @@ tcpServer
     -> ZoneAlist
     -> ServiceName
     -> TCPConf
+    -> STM ()
+    -> (IO () -> IO ())
     -> HostName
     -> IO ()
-tcpServer env keys zoneAlist port TCPConf{..} addr =
-    runTCPServerWithSettings settings tcpClientTimeout (Just addr) port $
-        \_tmgr alive s -> withClientSlot env tcpClients alive s $ do
+tcpServer env keys zoneAlist port TCPConf{..} stop installStop addr =
+    runTCPServerWithSettings settings (Just addr) port $
+        \s -> withClientSlot env tcpClients s $ do
+            deadline <- newDeadline tcpClientTimeout
             -- What a read brought back beyond the message it was
             -- asked for.  It belongs to the next one and has to be
             -- kept, or a peer which sends its next query without
@@ -310,22 +357,26 @@ tcpServer env keys zoneAlist port TCPConf{..} addr =
             ahead <- newIORef BS.empty
             let proto =
                     Proto
-                        { recvQuery = do
+                        { -- Ends the connection once idle or when clove stops.
+                          recvQuery = do
                             rest <- readIORef ahead
-                            (bs, rest') <- recvMessage tcpMessageLimit s rest
-                            writeIORef ahead rest'
-                            T.tickle alive
-                            sa <- getPeerName s
-                            return (bs, sa)
+                            r <- E.try $ recvMessageWith tcpMessageLimit s rest (expired deadline <|> stop)
+                            case r of
+                                Left GaveUp -> return Nothing
+                                Right (bs, rest') -> do
+                                    writeIORef ahead rest'
+                                    tickle deadline
+                                    sa <- getPeerName s
+                                    return $ Just (bs, sa)
                         , sendReply = \_sa bs -> do
-                            sendVC (sendTCP s) bs
-                            T.tickle alive
+                            sendVC (\bss -> orGaveUp $ NSB.sendManyWith s bss (expired deadline)) bs
+                            tickle deadline
                         , allowAXFR = Auth.tcpAllowAXFR
                         , protoName = "TCP"
                         , recvErrorFatal = True
                         , -- What a two byte length prefix can say.
                           replyLimit = const $ Just 65535
-                        , duringTransfer = handingOver tcpTransferLimit alive
+                        , duringTransfer = handingOver tcpTransferLimit deadline
                         , transferSlot = takeSlot tcpTransfers
                         }
             Auth.server env keys proto zoneAlist
@@ -334,6 +385,9 @@ tcpServer env keys zoneAlist port TCPConf{..} addr =
         defaultServerSettings
             { settingsClose = close -- withClientSlot drains it
             , settingsOnException = mishap env tcpSeldom
+            , settingsInstallShutdownHandler = installStop
+            , -- When clove stops, a zone transfer is given tcp-client-timeout to finish.
+              settingsGracefulShutdownTimeout = Just tcpClientTimeout
             }
 
 -- | A complaint made at most once in a while, with a count of the ones
@@ -397,8 +451,8 @@ mishap env seldom mpeer se = case E.fromException se of
 --
 --   A connection served keeps its slot until it has been drained and
 --   closed, so that the count bounds the descriptors held.
-withClientSlot :: Env -> Slots -> T.Handle -> Socket -> IO () -> IO ()
-withClientSlot env clients alive s body = do
+withClientSlot :: Env -> Slots -> Socket -> IO () -> IO ()
+withClientSlot env clients s body = do
     got <- takeSlot clients
     case got of
         Just release -> (body `E.finally` drain) `E.finally` release
@@ -413,21 +467,19 @@ withClientSlot env clients alive s body = do
                 ]
             void $ trySync $ shutdown s ShutdownSend
   where
-    drain = do
-        T.pause alive
-        void $ trySync $ gracefulClose s tcpDrainTimeout
+    drain = void $ trySync $ gracefulClose s tcpDrainTimeout
 
 ----------------------------------------------------------------
 
-syncZone :: Env -> IORef Zone -> IO ()
-syncZone env zoneref = do
+syncZone :: Env -> IORef Zone -> STM () -> IO ()
+syncZone env zoneref stop = do
     -- The name never changes, so the label for the log can be taken
     -- once rather than on every pass.
     label <- zoneLabel . zoneName <$> readIORef zoneref
     -- The zone is loaded before the first wait rather than in newZone,
     -- so that the servers can start listening straight away.
-    load False
-    loopLogErrIn env WARNING label go
+    whileLogErrIn env WARNING label (False <$ load False) stop
+    whileLogErrIn env WARNING label go stop
   where
     -- The secondaries are told only when the serial has moved, which
     -- is all they would look at (RFC 1996 Sec 4.7).
@@ -463,8 +515,11 @@ syncZone env zoneref = do
                 (Just a, Just b) -> Just $ min a b
                 (Nothing, b) -> b
                 (a, Nothing) -> a
-        -- A signal or timeout breaks this wait.
+        -- A signal or timeout breaks this wait; clove stopping wakes it.
         zoneTimeoutWait mtm
+        stopped <- atomically $ (True <$ stop) `orElse` return False
+        if stopped then return False else True <$ next Zone{..}
+    next Zone{..} = do
         -- A rollover which goes wrong must not stop the zone from
         -- being loaded: that is how it would recover.  Its signatures
         -- are made again all the same, so that they do not run out.
