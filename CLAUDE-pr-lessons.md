@@ -1,6 +1,6 @@
 # PR の実例集：まずかった PR と、やり直し後の形
 
-`CLAUDE.md` の「PR と差分の作り方」「コミットメッセージ」「既知の逸脱」の各規則について、実際の PR での例を集めたもの。
+`CLAUDE.md` の「PR と差分の作り方」「コミットメッセージ」「設計の原則」「既知の逸脱」の各規則について、実際の PR での例を集めたもの。
 規則の本体は `CLAUDE.md` にあり、ここは読み物。番号は iijlab/dnsext の PR 番号。
 やり直しが進んで「悪い例」の実体が消えたら、該当する項目は削ってよい。
 
@@ -11,15 +11,19 @@
 - #284（DNS-0x20）は「表記を折り畳むサーバへの問い合わせ直し」と「既定値を on にする運用判断」を 1 つの PR にした。「落とせるように別コミットにした」とあるが、運用上の判断は別 PR にする。
 - #257（ECDSA の整数を曲線幅に）は、RFC 6605 §4 が対象とする公開鍵と署名に加えて、要求外の秘密鍵ファイルの形式まで変えた。やり直し（bp-rearrange-257）は公開鍵と署名だけ。
 - #253 は doctest から外部依存を外す話に、bogus 判定のテスト追加という別の話題を足した。
+- #254（ゾーンファイルのパーサの高速化）は、9 つの変更を 10 コミット、+275/-36 で 1 つの PR にした。やり直しは #335（`EString` と `CS'` の除去）、#336（正格化とプラグマ）、#337（字句解析の遅延 IO 化）の 3 本に分けた。
 
 ### 差分を最小に
 
 - #253（fillDelegationDS の doctest）は、外部に問い合わせないようにするだけの修正に、応答表を運ぶ ReaderT、noDS / signedDS の 2 表、isBogus 判定を足して +35/-4 になった。やり直し（rearrange-253）は +9/-37。
 - #257 は本体 +27 に対しテスト +67（先頭ゼロの鍵 4 本、署名 500 回 × 2 曲線）。やり直しは ECDSA.hs の +10/-3 だけ。
+- #254 の `4287b89c` は、`INLINEABLE` に加えて `SPECIALIZE` を 22 行と、そのための `-Wno-orphans` とコメントを足した。PR の説明に「`INLINEABLE` だけの場合と同じ計測値になる」とある。やり直し（#336 の `71ea9b59`）は `INLINEABLE` と `INLINE` だけ。
+- scenario-ports（`689974d8`）は、3 回の `freePort` が同じ番号を返すことを直すのに、ポートの範囲と探し方まで変えて +30/-14 になった。やり直し（scenario-ports-redo の `e6e683ec`）は、3 つを同時に bind したまま番号を読む +7/-7。
 
 ### 症状でなく原因を
 
 - #253 の doctest が壊れた原因は、実在ドメイン（mew.org / org.）を例に使い、mew.org が DS を持った日に答えが変わったこと。元の PR は名前を残して応答だけ差し替えた。やり直しは example. / 192.0.2.x に替えて原因を断った。
+- #254 の `05b170c8` は、`EString`（バイトごとのエスケープの有無）のメモリを減らすために、リストをフラグに替えた。やり直し（#335）は、`EString` を使う処理そのものが誤り（RFC 9460 Appendix A.1 は、値リストを character-string の復号後に区切る）だったので、`EString` を取り除いた。同じ位置で比べた最大常駐の減少は、17% に対して 30%。
 
 ### 例示用の空間
 
@@ -30,10 +34,16 @@
 - #266（RRset の TTL は最小値）は本体 1 行の修正に対して test/RRsetSpec.hs（36 行）を新設し、cabal に追加した。既存の doctest で足りる。
 - #303（最上位ビット TTL）と #304（保持上限）は Internal.hs の export を増やし、test/TTLSpec.hs（56 行）と test/MaxCacheTTLSpec.hs（57 行）を新設した。元になった #265 と同じ形。
 - #268（verifyRRSIG のワイルドカード）は、使用例として残している API（verifyRRSIG）に 3 件のテストと RSA 鍵定数の括り出しを足した。本体の経路は verifyRRSIGsorted なので意味が薄く、マージ時に全部戻した。
+- #293（DS の問い合わせを親へ送る）は、シナリオ `dnsext-scenario/test/parent-ds/` を 7 ファイル新設し、cabal への追加と合わせて 139 行になった。やり直し（fix-parent-ds）は、それを消して `resolveExact` の doctest 11 行に替えた。doctest では見ないこと（応答の AD ビット、キャッシュ後の検証、応答しない委任先）は、消すコミット `126b4f21` の本文に書いてある。
+- #295（未署名委任の証明）は、シナリオ `stripped-denial` を 8 ファイル新設し、cabal への追加と合わせて 121 行になった。やり直し（#338）は、`delegationWithCache` の doctest（`ecd2b670`、+24/-1）で見る。
 
 ### 既存モジュールの役割を広げない
 
 - #277（DNS-0x20）は識別子生成のモジュール `DNS.Do53.Id` を「推測されにくい部分の生成元」に広げ、`nextId` を `nextBytes` に一般化して、名前の case を混ぜる処理を同居させた。識別子の話（#274）と 0x20 の話が同じモジュールに混ざった。
+
+### 同じ判定を呼び出し側に散らさない
+
+- #299 と #295 は、「DS が無いことの証明が無ければ bogus」という判定を、呼び出し側の 2 箇所（`ResolveJust.hs` の `queryDS` と、`Delegation.hs` の `delegationWithCache`）に別々に書いた。やり直し（#338）は、どちらも `verifyUnsigned` を通る形に揃えてから、判定を `unsignedDelegationOrNoDataAction` の中の 1 箇所に置いた。
 
 ## コメントと Haddock
 
@@ -43,6 +53,25 @@
 - #268 の RFC 4035 §5.3.2 の引用と MUST NOT の説明 6 行は、やり直しで `-- For wildcard case` の 1 行になった。Haddock は「verifyRRSIG は verifyRRSIGsorted の使用例としてのみ存在する」と API の位置づけだけを書く形に。
 - #253 の Haddock には「What the parent says is not the internet's to decide any more.」のような段落が 3 つあった。やり直しでは全部無い。
 - #277 の `DNS.Do53.Id` 冒頭 Haddock（15 行）、`mixCase`（10 行）、`checkRespM'`（4 行）、#284 の再送箇所（5 行 × 2）。
+- #254 の `a85316ed` は、`Control.Monad.Trans.State.Strict` の import に、遅延版でサンクが残る仕組みと実測値（557 MB と 193 MB）を 6 行で書いた。`5b61a11f` は、`parseFile` の Haddock に、遅延させた理由と、エラーの出方の違いを 15 行で書いた。やり直し（#336 の `cf090de0`、#337 の `6fe0295b`）では、どちらも無い。経緯と実測はコミットの本文にある。
+
+### 処理内容ではなく意味を書く
+
+- #337 の `refuse`（`DNS.ZoneFile.IO.parseFile`）。下書きのコメントは、壊れ方を順に追い、「ここで force する」という処理内容と、呼び出し側の都合で終わっていた。直した後は、その箇所の意味（エラーを純粋な値に残さず、この関数の IO で上げる）を書いている。
+
+  直す前（下書き）：
+
+  ```haskell
+  -- The message can quote tokens of a line not yet lexed, whose lexing
+  -- fails: force it here, so the caller catches an exception it can show.
+  ```
+
+  直した後（`e1cfd9b1`）：
+
+  ```haskell
+  -- When lexing the tokens needed to show a parse error fails, that error is
+  -- not left in a pure value: it is raised here, in the IO of this function.
+  ```
 
 ### 同じコメントを繰り返さない
 
@@ -66,10 +95,12 @@
 ### 根拠の書き方
 
 - #284 のコミット本文に「BIND、NSD、Knot はみな名前をそのまま返す」とあるが、確かめた方法が書かれていない。
+- #295 と #299 は、証明が無ければ bogus にする根拠を RFC 4035 Sec 5.2 とした。やり直し（#338 の `b1f6e810`）は、Sec 5.2 が求める DS の問い合わせは行わないことと、bogus にする理由は Sec 3.1.4 に違反した応答であることを、分けて書いている。
+- #254 の `668b8344` の本文は、パーサ単体の最大常駐が「327 MB → 189 MB」になるとした。やり直し（#336 の `bb4d56e1`）で同じ順序で計り直すと、240 MB → 232 MB だった。やり直しの本文は、計測環境の違い（Arm の macOS と x86-64 の Linux）と、元の値を「参考」として分けて載せている。
 
 ### 積み重ねた PR
 
-- #299（証明の無い DS 不在）の doctest は、#253 のやり直し前の形（`runChild noDS` と ReaderT の応答表）に依存していた。main が rearrange-253 で戻ったあと噛み合わなくなり、rebase と doctest の作り直しが要る。
+- #299（証明の無い DS 不在）の doctest は、#253 のやり直し前の形（`runChild noDS` と ReaderT の応答表）に依存していた。main が rearrange-253 で戻ったあと噛み合わなくなり、やり直し（#338 の `62f67824`）で doctest を作り直した。
 - #296 は #295 の上に積んである。概要にその旨と番号を書くのはよい。
 
 ## コミットメッセージ
@@ -78,15 +109,38 @@
 
 - 接頭辞の無い件名：#275 `a response is not a question, and is not answered`、#277 `mixing the case of a query, and checking it comes back (DNS-0x20)`、#285 `read on what somebody typed, and a number which has to fit`。
 
+### 件名の言い回し
+
+- #254 の `4287b89c`：`dnsext-utils: letting the parser combinators be specialised` → やり直し（#336 の `71ea9b59`）：`dnsext-utils: add INLINEABLE to the parser combinators and INLINE to the instance methods`。
+- #337 の下書き：`dnsext-utils: parseFile forces what it has to say before failing` → `e1cfd9b1`：`dnsext-utils: evaluate the parse error message before failing in parseFile`。直す前は擬人化した言い回しで、何を評価するのかが件名から分からない。
+
 ### 本文
 
 - #257 の本文は英語で、clove での実測ログ、確率計算、無関係な dnsext-do53 のテスト失敗の話まで含む。
 - #258 は修正 1 行に対し、実測表とログ付きの英語の本文。
 - #271 は修正 1 行に対し、実測ログ付きの英語の本文。コメントはマージ時に `bowline: simplify comment.` で手直しした。
+- #337 の `e1cfd9b1` の本文。下書きは、壊れ方の仕組みを順に追っていて、どの変更で生じた問題かが無かった。直した後は、どの変更で生じた問題かと、どう直したかを書いている。
+
+  直す前（下書き）：
+
+  ```
+  parse エラーのメッセージは失敗位置から 7 トークンを引用するので、まだ字句解析していない行に届くことがある。その行が字句解析できないと、呼び出し側がメッセージを show した時点で例外が飛び、catch の外に抜ける。
+  メッセージを評価してから fail することで、字句解析の例外も parseFile の中で投げられ、呼び出し側は 1 つの例外を捕まえて表示できる。
+  ```
+
+  直した後：
+
+  ```
+  #254 時点での実装で、遅延 IO のセマンティクスへと変更されたことで、解釈エラー文字列の純粋な文脈で、字句解析エラーが発火してしまう問題が新たに発生した。
+  この問題を、字句解析エラーを IO 文脈で発火するようにして修正している。
+  ```
 
 ### やり直しの分け方
 
 - rearrange-253 の 3 コミット：`doctest: fillDelecationDS: revert #253 to rearrange` → `doctest: fillDelegationDS: minimum fix for dummy parent` → `doctest: fillDelegationDS: switch to example data`。件名だけで本文なし。
+- #338（#299 と #295 のやり直し）の 7 コミット：`revert #299 to rearrange`（本文に、どういう形でやり直すかを 1 行）→ 準備の 3 コミット（本文の 1 行目は「未署名委任の証明を厳密化する準備。」）→ doctest の 2 コミット（本文に「この時点では赤になり、次の修正コミットで緑になる」）→ 修正の 1 コミット。
+- fix-parent-ds（#293 のやり直し）：シナリオを消す → doctest を足す（この時点では赤）→ 修正（緑）。
+- scenario-ports-redo：`Revert "..."`（本文に、差分が大きすぎたという理由）→ 小さい修正の 1 コミット。
 
 ## 既知の逸脱：DNS-0x20（#277、#284）が原則からずれている点
 
@@ -101,3 +155,8 @@
 - #284 は「折り畳むサーバを覚えない」と選び、そのサーバに毎回 2 往復かける。理由付け（覚えると ID を 1 回当てた攻撃者に恒久的な降格を許す）は妥当だが、結果として `Do53Stub` の中で 2 回送る設計になった。原則の立場は、失敗を早く返して `ResolveJust` が別の NS や別のクエリで問い合わせ直すこと。
 
 やり直しの方向：#277 / #284 を巻き戻し、表記を混ぜるのも、表記が合わないサーバへの問い合わせ直しも `ResolveJust` に置く。`Do53Stub` には TCP 切り替えと同じ形で判定関数だけを渡す。`dnsext-do53` には手を入れない。
+
+## 設計の原則：純粋な値にエラーを残さない
+
+- #254 の `5b61a11f` は、字句解析を遅延させるために、字句解析の失敗を純粋な値の中から `E.throw . userError` で投げた。失敗が型に表れない。やり直し（#337 の `6fe0295b`）は、`unsafeInterleaveIO` の中で `fail` する形にして、字句列が遅延 IO で得られることを明示した。
+- 同じ変更で、解釈エラーのメッセージ（純粋な文字列）の中に、字句解析エラーが残るようになった。メッセージを表示する側で例外が飛び、`parseFile` を囲む catch では捕まらない。`e1cfd9b1` は、`refuse` でメッセージを `E.evaluate` してから `fail` し、`parseFile` の IO 文脈でのエラーにした。
