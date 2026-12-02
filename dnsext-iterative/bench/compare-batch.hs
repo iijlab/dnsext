@@ -67,7 +67,7 @@ run (h1, p1) (h2, p2) inputs = do
         _ -> Left [s, "run: unsupported type: " ++ tn]
 
 mkRE :: String -> Word16 -> IO ResolvEnv
-mkRE host port = renv <$> DNS.newConcurrentGenId
+mkRE host port = pure $ renv DNS.singleGenId
   where
     ris genId =
         [ defaultResolvInfo

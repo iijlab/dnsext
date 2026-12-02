@@ -63,7 +63,7 @@ import qualified Data.ByteArray as BA
 import Data.ByteString.Base16 as B16
 
 -- dnsext packages
-import DNS.Do53.Internal (newConcurrentGenId)
+import DNS.Do53.Internal (singleGenId)
 import DNS.RRCache (RRCacheOps (..))
 import qualified DNS.RRCache as Cache
 import DNS.SEC
@@ -95,7 +95,7 @@ version = "0.0.0.20260209"
 -- | Creating a new 'Env'.
 newEmptyEnv :: IO Env
 newEmptyEnv = do
-    genId    <- newConcurrentGenId
+    let genId = singleGenId
     rootRef  <- newIORef Nothing
     statsInfo <- getNumCapabilities <&> \cap -> [("threads", show cap), ("version", version)]
     stats <- newStats
