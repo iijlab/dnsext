@@ -97,7 +97,6 @@ test-suite spec
         FakeServer
         IdSpec
         LookupSpec
-        MixCaseSpec
         IOSpec
         UDPSpec
         VCSpec
