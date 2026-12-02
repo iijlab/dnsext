@@ -179,7 +179,7 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
                 CResultHit vr replyMsg -> do
                     duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
                     updateHistogram_ env duration (stats_ env)
-                    bs <- evaluateEncoded env inp qeh replyMsg
+                    bs <- evaluateEncoded env inp qeh replyMsg{questionCase = questionCase queryMsg}
                     mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheHit, QueriesAll]
                     blockingEnqueue_ "dnstap - hit" $ record env inp replyMsg bs
                     blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
@@ -203,7 +203,7 @@ workerLogic env wstat fromCacher = handledLoop env "worker" $ do
     updateHistogram_ env duration (stats_ env)
     case ex of
         Right (vr, replyMsg) -> do
-            bs <- evaluateEncoded env inp qeh replyMsg
+            bs <- evaluateEncoded env inp qeh replyMsg{questionCase = questionCase queryMsg}
             mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
             blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
             blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
