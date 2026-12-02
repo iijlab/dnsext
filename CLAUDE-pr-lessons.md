@@ -157,6 +157,83 @@
   この問題を、字句解析エラーを IO 文脈で発火するようにして修正している。
   ```
 
+### 本文をアプリケーションの言葉で書く
+
+#338 の準備と修正の 4 コミットは、本文を書き直してある。直す前は、関数の引数、戻り値、呼び出し元といった実装の細部と、壊れ方の説明を書いていた。直した後は、コミットの目的、DNS の上での決まり、何に対して何をするかを書いている。
+
+- `b59e9505`（`unsignedDelegationOrNoDataAction does not look at NSEC/NSEC3 without DNSKEY`）
+
+  直す前：
+
+  ```
+  DNSKEY が無い（未署名の）ゾーンの応答に NSEC/NSEC3 が付いていると、署名を検証できずに ServerFailure になっていた。
+  DNSKEY が無ければ NSEC/NSEC3 を見ずに空のリストを返す。
+  ```
+
+  直した後：
+
+  ```
+  未署名委任の証明を厳密化する準備。
+  厳密化するときのロジックを単純にするために、署名されていないゾーンの場合を分けておく。
+  ```
+
+- `926f5b31`（`verifyUnsigned asks for a proof of no DS at a delegation`）
+
+  直す前：
+
+  ```
+  参照応答に DS が無いとき、不在の証明を求める型に A を渡していた。型を DS に固定した verifyUnsigned を足して、delegationWithCache から呼ぶ。
+  委任点の NSEC/NSEC3 が NODATA を示せるのは DS だけなので、A のままでは正当な未署名の委任でも証明が成り立たない。
+  証明が無くても空のリストを返して続けるのは変わらない。失敗にするのは後のコミットで行う。
+  ```
+
+  直した後：
+
+  ```
+  未署名委任の証明を厳密化する準備。
+  OptOutでないゾーンからの未署名委任を証明するときは、DS の不在を証明する。
+  証明の厳密化の前に対象を DS へと固定した verifyUnsigned アクションを準備し、委任情報の検査に適用する。
+  ```
+
+- `99592839`（`queryDS looks for a proof when the answer has no DS`）
+
+  直す前：
+
+  ```
+  queryDS は、親に DS を問い合わせて DS の無い応答が返ると、証明の有無を見ずに子を insecure としていた。
+  Delegation の verifyUnsigned を export して呼ぶ。
+  証明が無くても空のリストを返して続けるので、この時点では挙動は変わらない。失敗にするのは後のコミットで行う。
+  ```
+
+  直した後：
+
+  ```
+  未署名委任の証明を厳密化する準備。
+  OptOutでないゾーンからの未署名委任を証明するときは、DS の不在を証明する。
+  証明の厳密化の前に、TTL 切れの DS を取得し直した結果の検査に verifyUnsigned を適用する。
+  ```
+
+- `b1f6e810`（`unsignedDelegationOrNoDataAction is bogus without a proof in a signed zone`）
+
+  直す前：
+
+  ```
+  NSEC/NSEC3 が無いときも証明が見つからないときも空のリストを返していたので、DS を抜かれた応答でも子を未署名として受け入れていた。
+  署名ゾーン（DNSKEY がある）ではどちらも bogus にし、署名の検証の失敗も ServerFailure から bogus に揃える。
+  RFC 4035 Sec 5.2 が求める DS の問い合わせは行わず、Sec 3.1.4 に違反している応答であることを理由に bogus にする。
+  ```
+
+  直した後：
+
+  ```
+  未署名委任の証明の厳密化のために、OptOutでないゾーンから場合に DS の不在を検査する。
+  RFC 4035 Sec 5.2 が求める DS の問い合わせは行わず、Sec 3.1.4 に違反している応答であることを理由に bogus にする。
+  NSEC/NSEC3 の署名検証エラーの場合も bogusError に合わせる。
+  ```
+
+- 言い換えの対応：「型に A を渡していた／型を DS に固定」→「対象を DS へと固定」、「delegationWithCache から呼ぶ」→「委任情報の検査に適用する」、「queryDS は、親に DS を問い合わせて…」→「TTL 切れの DS を取得し直した結果の検査」、「DNSKEY が無ければ…空のリストを返す」→「署名されていないゾーンの場合を分けておく」。
+- doctest を足す 2 コミット（`62f67824`、`ecd2b670`）の本文は直していない。何を見るテストかを DNS の言葉で書いてあり、「この時点では赤になり、次の修正コミットで緑になる」で終わる。
+
 ### やり直しの分け方
 
 - rearrange-253 の 3 コミット：`doctest: fillDelecationDS: revert #253 to rearrange` → `doctest: fillDelegationDS: minimum fix for dummy parent` → `doctest: fillDelegationDS: switch to example data`。件名だけで本文なし。
