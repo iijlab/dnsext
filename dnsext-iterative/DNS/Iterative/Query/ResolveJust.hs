@@ -387,12 +387,7 @@ queryDS dc src@Delegation{..} dom = do
     (msg, _) <- delegationFallbacks dc True (logLn Log.DEMO . unwords . ainfo) src dom DS
     Verify.cases NoCheckDisabled zone dnskeys rankedAnswer msg dom DS (DNS.fromRData . rdata) (nullDS msg) ncDS withDS
   where
-    {- RFC 4035 Sec 5.2: a missing DS is insecure only with a proof of its absence -}
-    nullDS msg = do
-        witnesses <- unsignedDelegationOrNoDataAction zone dnskeys dom DS msg
-        when (null witnesses && not (null dnskeys)) $
-            bogus "no DS, and nothing to say there is none"
-        insecure "no DS, so no verify" $> []
+    nullDS msg = verifyUnsigned zone dnskeys dom msg *> insecure "no DS, so no verify" $> []
     ncDS ncLog = ncLog *> bogus "not canonical DS"
     withDS rds = Verify.withResult DS msgf (\_ _ _ _ -> pure rds) rds  {- not reach for no-verify and check-disabled cases -}
     insecure ~vmsg = Verify.insecureLog (msgf vmsg)
