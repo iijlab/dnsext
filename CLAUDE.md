@@ -29,11 +29,18 @@
 ### コメントと Haddock
 
 - ソースコード内のコメントは 1 つあたり長くとも 3 行程度、要点が伝わるなら 1 行にまとめる。
-- コメントと Haddock には、その関数・その箇所の意味を書く。意味とは、アプリケーション（DNS の処理）から見て、それが何を表すか、何のためにあるか、何を保証するかである。
-- 具体的な処理内容を書かない。どの関数を呼ぶか、どの順に何をするか、どの値を比べるかは、コードを読めば分かる。コードを日本語や英語に書き写したコメントは要らない。
-  - 例：`refuse e = E.evaluate (length e) >> fail e` に付けるのは、「メッセージの長さを評価してから fail する」（処理内容）ではなく、「字句解析エラーを純粋な値に残さず、この関数の IO で上げる」（意味）。
-  - 例：`-- For wildcard case`、`-- RFC 6605 requires each ECDSA integer to be encoded at curve width.`
-- 意味は、その箇所について書く。呼び出し側でその後に何が起きるかを順に追う書き方をしない。
+- コメントと Haddock には、その関数・その箇所の意味を、アプリケーションの言葉（DNS の用語、設定項目の名前、RFC の要求）で書く。書くのは次のどれかで、たいてい 1 行で足りる。
+  - どの場合か：`-- For wildcard case`、``{- `monitor` is empty, when `monitor-stdio` is `False` and `monitor-addrs` is `null`. -}``
+  - 何を求めるか、何を確かめるか：`-- | Looking for a proof that the delegation to @dom@ has no DS`、`-- Test excessive iteration counts.`
+  - どの要求を満たすか：`-- RFC 6605 requires each ECDSA integer to be encoded at curve width.`、`{- RFC 4035 Sec 5.2, RFC 5155 Sec 8.9 -}`
+  - いまの値や形を選んだ判断：`-- | Choose a conservative limit, considering that <RFC 9276 Sec 3.1 の URL> requires the iteration count to be 0.`
+  - API の位置づけ（誰が、どの経路で使うものか）：`` -- | `verifyRRSIG` exists only as an example of how to use `verifyRRSIGsorted`. ``
+  - 保証する性質：`-- ... that error is not left in a pure value: it is raised here, in the IO of this function.`
+- 次のことは、コメントに書かない。
+  - 具体的な処理内容（どの関数を呼ぶか、どの順に何をするか、どの値を比べるか）。コードを読めば分かる。
+  - 実行時の仕組みの説明（サンクがどう残るか、`conc []` がすぐ終わること、ハッシュが何回繰り返されるか）。
+  - 壊れ方や攻撃の筋書き、実測値、呼び出し側でその後に何が起きるか。
+- コードと名前で意味が伝わる箇所には、コメントを付けない。
 - 経緯（なぜそうなったか、前はどうだったか、実測で何が起きたか、確率がどうか）はコミットメッセージに書く。
 - 同じ趣旨のコメントを複数箇所に繰り返さない。
 - RFC の引用はコミットメッセージに置き、コードには節番号だけを残す。

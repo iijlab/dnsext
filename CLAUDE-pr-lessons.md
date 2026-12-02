@@ -57,6 +57,28 @@
 
 ### 処理内容ではなく意味を書く
 
+やり直しで直したコメントは、どれも、仕組みや壊れ方の説明をやめて、アプリケーションの言葉での意味を 1〜3 行で書いている。
+
+- どの場合か：#271 の bowline.hs。「`conc []` はすぐ終わるので、monitor 無しで race すると始まる前に終わっていた…」という 7 行は、`c887300a` で次の 2 行になった。分岐が当たる条件を、設定項目の名前で書いている。
+
+  ```haskell
+  {- `monitor` is empty,
+      when `monitor-stdio` is `False` and `monitor-addrs` is `null`. -}
+  ```
+
+- いまの値を選んだ判断：#261 の `maxNSEC3Iterations`。ハッシュの繰り返しの仕組み、実測（860 ms と 0.85 ms）、攻撃の筋書きを書いた 14 行の Haddock は、`2a6bc0a4` で次の 3 行になった（値も 100 から 16 に変えた）。
+
+  ```haskell
+  -- | Choose a conservative limit, considering that
+  --   <https://datatracker.ietf.org/doc/html/rfc9276#section-3.1>
+  --   requires the iteration count to be 0.
+  ```
+
+- 何を確かめるか：#261 のテスト。同じ仕組みの説明 6 行は、`dfd7d05b` で `-- Test excessive iteration counts.` の 1 行になった。
+- API の位置づけ：#268 の `verifyRRSIG`。ワイルドカードの署名データの組み立て方を説明した Haddock は、`42b77006` で「`verifyRRSIGsorted` の使用例としてのみ存在する。フルリゾルバは正規化済みの RRset を扱うので、その経路には向かない」という位置づけになった。
+- 何を求めるか：#338 の `verifyUnsigned`（`926f5b31`）。`-- | Looking for a proof that the delegation to @dom@ has no DS`。`unsignedDelegationOrNoDataAction` を `DS` で呼ぶ、とは書いていない。
+- コメントを付けない：#254 の `StateT` の import のコメントは、やり直し（#336）で無くなった。#253 の doctest の段落も、やり直しで無くなった。
+
 - #337 の `refuse`（`DNS.ZoneFile.IO.parseFile`）。下書きのコメントは、壊れ方を順に追い、「ここで force する」という処理内容と、呼び出し側の都合で終わっていた。直した後は、その箇所の意味（エラーを純粋な値に残さず、この関数の IO で上げる）を書いている。
 
   直す前（下書き）：
