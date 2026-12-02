@@ -70,9 +70,9 @@ rootServers =
 -- |
 -- >>> (ns, ad) <- getRootServers "root.hints.test"
 -- >>> map ((,) <$> rrname <*> rdata) ns
--- [(".",M.ROOT-SERVERS.NET.)]
+-- [(".",m.root-servers.net.)]
 -- >>> map ((,) <$> rrname <*> rdata) ad
--- [("M.ROOT-SERVERS.NET.",202.12.27.33),("M.ROOT-SERVERS.NET.",2001:dc3::35)]
+-- [("m.root-servers.net.",202.12.27.33),("m.root-servers.net.",2001:dc3::35)]
 getRootServers :: FilePath -> IO ([ResourceRecord], [ResourceRecord])
 getRootServers hintPath = do
     rs <- Zone.parseFile hintPath "."

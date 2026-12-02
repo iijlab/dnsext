@@ -127,7 +127,7 @@ domain o =
             | otherwise -> just
 
 domainFromWireLabels :: WireLabels -> Domain
-domainFromWireLabels = Domain
+domainFromWireLabels = Domain . fmap lowercase
 
 instance Eq Domain where
     Domain d0 == Domain d1 = d0 `eqF` d1
