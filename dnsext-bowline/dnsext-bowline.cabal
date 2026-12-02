@@ -160,6 +160,7 @@ executable clove
                       KeyFile
                       Net
                       Notify
+                      Pool
                       Serial
                       TSIGKeys
                       Types

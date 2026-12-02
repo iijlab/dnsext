@@ -91,6 +91,8 @@ data ZoneConf = ZoneConf
     --   denied.
     , cnf_rrsig_lifetime        :: Int
     , cnf_zsk_rollover_duration :: Int
+    , cnf_pool_all_up           :: [String]
+    , cnf_pool_failover         :: [String]
     , cnf_signer                :: String
     -- ^ The name to put in the signer field of the RRSIGs over this
     --   zone's data, when it is to be a zone other than this one.  Only
@@ -149,6 +151,8 @@ defaultZoneConf =
         , cnf_nsec3_optout          = False
         , cnf_rrsig_lifetime        = 864000 -- 10 days
         , cnf_zsk_rollover_duration = 604800 -- 7 days
+        , cnf_pool_all_up           = []
+        , cnf_pool_failover         = []
         , cnf_signer                = ""
         , cnf_spoof_nxdomain       = []
         , cnf_spoof_answer         = ""
@@ -221,6 +225,8 @@ makeZoneConf def conf = do
     cnf_source                <- get "source"                cnf_source
     cnf_source_port           <- get "source-port"           cnf_source_port
     cnf_source_key            <- get "source-key"            cnf_source_key
+    cnf_pool_all_up           <- get "pool-all-up"           cnf_pool_all_up
+    cnf_pool_failover         <- get "pool-failover"         cnf_pool_failover
     cnf_signer                <- get "signer"                cnf_signer
     cnf_spoof_nxdomain        <- get "spoof-nxdomain"        cnf_spoof_nxdomain
     cnf_spoof_answer          <- get "spoof-answer"          cnf_spoof_answer
