@@ -99,6 +99,8 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
         withZoneName $
             E.ioError $
                 E.userError "pool-all-up, pool-failover: only for a zone with signing: yes"
+    when (cnf_check && null pools) $
+        envPutLines env WARNING Nothing [zoneLabel zone ++ "check is yes, but there is no pool to check"]
     notifyKey <- withZoneName $ namedKey keys "notify-key" cnf_notify_key
     -- Each switch gates its key as it does its address list below.
     allowNotifyKey <- gated cnf_allow_notify <$> withZoneName (namedKey keys "allow-notify-key" cnf_allow_notify_key)
@@ -151,6 +153,8 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneBatches = batches
             , zoneRRs = []
             , zonePools = pools
+            , zoneCheckConf = checkConf
+            , zoneChecked = []
             , zoneDown = []
             , zoneReady = False
             , zoneFromFile = fromFile source
@@ -175,6 +179,9 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     zone = fromRepresentation cnf_zone
     source = readSource zoneconf
     gated allowed mkey = if allowed then mkey else Nothing
+    checkConf
+        | cnf_check = Just $ CheckConf cnf_check_port cnf_check_interval cnf_check_timeout cnf_check_down cnf_check_up
+        | otherwise = Nothing
     unusedUnder switch allowed key addrs =
         unless (allowed || (null key && null addrs)) $
             envPutLines
@@ -406,7 +413,8 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         createDirectoryIfMissing True zoneDir
         mupstream <- loadUpstreamSerial zoneDir
         got <- renewed <$> loadSource env key zone (sinceSerial oldRRs mupstream) source
-        down <- if null (zonePools z) then pure [] else loadDown (zoneDir </> "down")
+        written <- if null (zonePools z) then pure [] else loadDown (zoneDir </> "down")
+        let down = nub $ sort $ written ++ zoneChecked z
         -- Signed again only for something new, a rollover or a change in
         -- what the pools serve, so that the serial moves exactly when the
         -- zone does (#312).

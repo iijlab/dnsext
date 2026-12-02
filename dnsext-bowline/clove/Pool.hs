@@ -7,6 +7,7 @@ module Pool (
     Pools,
     readPools,
     choose,
+    candidates,
     unusedInPools,
     loadDown,
 ) where
@@ -103,6 +104,13 @@ choose pools down rrs = concatMap pick rrs
         orAll ips = ips
         -- The candidates not listed come after the ones which are.
         ordered prio = sortOn (\ip -> length $ takeWhile (/= ip) prio) cands
+
+-- | Every address the pools may serve.
+--
+-- >>> candidates pools rrs
+-- [192.0.2.1,192.0.2.2]
+candidates :: Pools -> [ResourceRecord] -> [IP]
+candidates pools rrs = nub [ip | r <- rrs, rrname r `elem` map fst pools, Just ip <- [addrOf r]]
 
 addrOf :: ResourceRecord -> Maybe IP
 addrOf r = case rrtype r of

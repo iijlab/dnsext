@@ -79,6 +79,21 @@ noSpoof =
 
 ----------------------------------------------------------------
 
+-- | How the addresses of the pools are checked: by connecting to them
+--   over TCP.  Times are in seconds.
+data CheckConf = CheckConf
+    { checkPort :: PortNumber
+    , checkInterval :: Int
+    , checkTimeout :: Int
+    , checkDown :: Int
+    -- ^ Failures in a row which take an address down
+    , checkUp :: Int
+    -- ^ Successes in a row which bring it back
+    }
+    deriving (Eq, Show)
+
+----------------------------------------------------------------
+
 type WakeUp = IO ()
 type TimeoutWait = Maybe Int -> IO () -- Nothing waits without timeout
 
@@ -108,8 +123,11 @@ data Zone = Zone
     -- ^ Records last obtained from the source, kept so that the zone
     --   can be signed again without transferring it again.
     , zonePools :: Pools
+    , zoneCheckConf :: Maybe CheckConf
+    , zoneChecked :: [IP]
+    -- ^ The addresses the checks found down
     , zoneDown :: [IP]
-    -- ^ The addresses last read as down
+    -- ^ The addresses last taken as down, checked or written in the file
     , zoneReady :: Bool
     , zoneFromFile :: Bool
     , zoneAnswered :: EpochTime

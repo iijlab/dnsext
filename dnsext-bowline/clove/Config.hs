@@ -93,6 +93,12 @@ data ZoneConf = ZoneConf
     , cnf_zsk_rollover_duration :: Int
     , cnf_pool_all_up           :: [String]
     , cnf_pool_failover         :: [String]
+    , cnf_check                 :: Bool
+    , cnf_check_port            :: PortNumber
+    , cnf_check_interval        :: Int
+    , cnf_check_timeout         :: Int
+    , cnf_check_down            :: Int
+    , cnf_check_up              :: Int
     , cnf_signer                :: String
     -- ^ The name to put in the signer field of the RRSIGs over this
     --   zone's data, when it is to be a zone other than this one.  Only
@@ -153,6 +159,12 @@ defaultZoneConf =
         , cnf_zsk_rollover_duration = 604800 -- 7 days
         , cnf_pool_all_up           = []
         , cnf_pool_failover         = []
+        , cnf_check                 = False
+        , cnf_check_port            = 80
+        , cnf_check_interval        = 10
+        , cnf_check_timeout         = 5
+        , cnf_check_down            = 3
+        , cnf_check_up              = 3
         , cnf_signer                = ""
         , cnf_spoof_nxdomain       = []
         , cnf_spoof_answer         = ""
@@ -227,6 +239,19 @@ makeZoneConf def conf = do
     cnf_source_key            <- get "source-key"            cnf_source_key
     cnf_pool_all_up           <- get "pool-all-up"           cnf_pool_all_up
     cnf_pool_failover         <- get "pool-failover"         cnf_pool_failover
+    cnf_check                 <- get "check"                 cnf_check
+    cnf_check_port            <- get "check-port"            cnf_check_port
+    cnf_check_interval        <- get "check-interval"        cnf_check_interval
+    cnf_check_timeout         <- get "check-timeout"         cnf_check_timeout
+    cnf_check_down            <- get "check-down"            cnf_check_down
+    cnf_check_up              <- get "check-up"              cnf_check_up
+    mapM_
+        (uncurry checkPositive)
+        [ (cnf_zone ++ ": check-interval", cnf_check_interval)
+        , (cnf_zone ++ ": check-timeout", cnf_check_timeout)
+        , (cnf_zone ++ ": check-down", cnf_check_down)
+        , (cnf_zone ++ ": check-up", cnf_check_up)
+        ]
     cnf_signer                <- get "signer"                cnf_signer
     cnf_spoof_nxdomain        <- get "spoof-nxdomain"        cnf_spoof_nxdomain
     cnf_spoof_answer          <- get "spoof-answer"          cnf_spoof_answer

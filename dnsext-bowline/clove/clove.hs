@@ -34,6 +34,7 @@ import Data.List (isPrefixOf)
 import Data.Word (Word16)
 
 import qualified Auth
+import Check (checkZone)
 import Config
 import Exception
 import KeyFile
@@ -72,6 +73,12 @@ main = reportingError $ do
         let onHUP = sequence_ (map zoneWakeUp zones) >> reopenLog
         void $ installHandler sigHUP (Catch onHUP) Nothing
         mapM_ (void . forkIO . syncZone env) zonerefs
+        -- Checkers of the pools, one for each zone which asks for it.
+        forM_ zonerefs $ \ref -> do
+            z <- readIORef ref
+            case zoneCheckConf z of
+                Just cc | not (null $ zonePools z) -> void $ forkIO $ checkZone env cc ref
+                _ -> return ()
         -- AXFR servers: TCP
         -- Counted across every address clove listens on, not once per
         -- address: a limit which each listener kept for itself would
