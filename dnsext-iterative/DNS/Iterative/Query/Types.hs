@@ -31,7 +31,7 @@ import DNS.WorkerStats (WorkerStatOP)
 -- this package
 import DNS.Iterative.Imports
 import DNS.Iterative.Query.Class
-import DNS.Iterative.Query.Norec (norec)
+import DNS.Iterative.Query.Norec (norec, noMoreTCP)
 
 ----------
 
@@ -76,7 +76,7 @@ instance MonadQuery DNSQuery where
     queryNorec dnssecOK aservers name typ = do
         env <- asksEnv id
         wstat <- asksWS id
-        norec env wstat dnssecOK aservers name typ
+        norec env wstat noMoreTCP dnssecOK aservers name typ
     {-# INLINEABLE queryNorec #-}
 
 runQueryT :: MonadIO m => QueryT m a -> Env -> WorkerStatOP -> QueryParam -> m (Either QueryError a, QueryState)

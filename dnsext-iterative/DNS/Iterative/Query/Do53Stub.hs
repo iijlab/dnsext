@@ -61,8 +61,10 @@ timeoutDNS' tag micro action = maybe (throwIO $ DNSErrorInfo TimeoutExpired tag)
 {- FOURMOLU_DISABLE -}
 -- | A resolver using UDP and TCP.
 --   fallback once for NoEDNS case
-udpTcpResolver1 :: OneshotResolver
-udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
+--   The first argument tells whether to ask again over TCP for a UDP response,
+--   in addition to the truncated one and the one which does not match the query.
+udpTcpResolver1 :: (Question -> DNSMessage -> Bool) -> OneshotResolver
+udpTcpResolver1 askTCP ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
     WStats.setThreadId ractionBlockingStat =<< myThreadId
     er1 <- udpGetResponse1 ri q qctl0
     dispatch qctl0 er1 $ Just $ \qctl1 -> do
@@ -71,12 +73,12 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
-    dispatch _qctl (Left e) _                       = return (Left e)
+    dispatch _qctl (Left e) _                                = return (Left e)
     dispatch  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) mayNoEDNS
-        | casesResp q ident msg (\_ -> True) False  = tcpResolver1 ri q qctl
-        | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
-        | trunCation (flags msg)                    = tcpResolver1 ri q qctl
-        | otherwise                                 = return (Right rply)
+        | casesResp q ident msg (\_ -> True) (askTCP q msg)  = tcpResolver1 ri q qctl
+        | Just noEDNS <- mayNoEDNS, askNoEDNS                = noEDNS qctl'
+        | trunCation (flags msg)                             = tcpResolver1 ri q qctl
+        | otherwise                                          = return (Right rply)
       where
         askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
         dok = extDO (qctlEdns qctl) == FlagSet
