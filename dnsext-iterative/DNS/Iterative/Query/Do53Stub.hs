@@ -61,8 +61,10 @@ timeoutDNS' tag micro action = maybe (throwIO $ DNSErrorInfo TimeoutExpired tag)
 {- FOURMOLU_DISABLE -}
 -- | A resolver using UDP and TCP.
 --   fallback once for NoEDNS case
-udpTcpResolver1 :: OneshotResolver
-udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
+--   The first argument tells whether to ask again over TCP for a UDP response,
+--   in addition to the truncated one and the one which does not match the query.
+udpTcpResolver1 :: (Question -> DNSMessage -> Bool) -> OneshotResolver
+udpTcpResolver1 askTCP ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
     WStats.setThreadId ractionBlockingStat =<< myThreadId
     er1 <- udpGetResponse1 ri q qctl0
     dispatch qctl0 er1 $ Just $ \qctl1 -> do
@@ -71,19 +73,29 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
-    dispatch qctl er mayNoEDNS = casesUDP q qctl er (tcpResolver1 ri q qctl) mayNoEDNS return
+    dispatch qctl er mayNoEDNS = casesUDP askTCP q qctl er (tcpResolver1 ri q qctl) mayNoEDNS return
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
 -- | Cases of the result of a UDP query:
 --   failing, asking again over TCP, asking again without EDNS, or accepting the response.
-casesUDP :: Question -> QueryControls -> Either DNSError (Identifier, Reply) -> a -> Maybe (QueryControls -> a) -> (Either DNSError Reply -> a) -> a
-casesUDP _ _qctl (Left e) _ _ done              = done (Left e)
-casesUDP q  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) tcp mayNoEDNS done
-    | casesResp q ident msg (\_ -> True) False  = tcp
-    | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
-    | trunCation (flags msg)                    = tcp
-    | otherwise                                 = done (Right rply)
+--   The first argument is the condition given to 'udpTcpResolver1'.
+--
+-- >>> :seti -XOverloadedStrings
+-- >>> q = Question "example." A IN
+-- >>> resp = defaultResponse{question = q}
+-- >>> formErr = resp{rcode = FormatErr, ednsHeader = NoEDNS}
+-- >>> reply msg = Right (0, Reply (NameTag "192.0.2.1" 53 "UDP") msg 0 0)
+-- >>> cases askTCP er = casesUDP askTCP q mempty er "TCP" (Just $ const "NoEDNS") (either (const "fail") (const "accept"))
+-- >>> [cases askTCP er | askTCP <- [\_ _ -> False, \_ _ -> True], er <- [Left TimeoutExpired, reply resp, reply formErr]] :: [String]
+-- ["fail","accept","NoEDNS","fail","TCP","TCP"]
+casesUDP :: (Question -> DNSMessage -> Bool) -> Question -> QueryControls -> Either DNSError (Identifier, Reply) -> a -> Maybe (QueryControls -> a) -> (Either DNSError Reply -> a) -> a
+casesUDP _ _ _qctl (Left e) _ _ done                     = done (Left e)
+casesUDP askTCP q qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) tcp mayNoEDNS done
+    | casesResp q ident msg (\_ -> True) (askTCP q msg)  = tcp
+    | Just noEDNS <- mayNoEDNS, askNoEDNS                = noEDNS qctl'
+    | trunCation (flags msg)                             = tcp
+    | otherwise                                          = done (Right rply)
   where
     askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
     dok = extDO (qctlEdns qctl) == FlagSet

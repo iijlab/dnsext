@@ -17,7 +17,7 @@ import DNS.WorkerStats (WorkerStatOP, noopWorkerStat)
 import DNS.Iterative.Imports hiding (insert)
 import DNS.Iterative.Query.Class (Address)
 import DNS.Iterative.Query.Env (Env (..), newEmptyEnv)
-import DNS.Iterative.Query.Norec (norec)
+import DNS.Iterative.Query.Norec (norec, noMoreTCP)
 
 newTestEnvNoCache :: ([String] -> IO ()) -> Bool -> IO Env
 newTestEnvNoCache putLines disableV6NS = (\env -> env{logLines_ = \_ _ -> putLines, disableV6NS_ = disableV6NS}) <$> newEmptyEnv
@@ -41,7 +41,7 @@ newTestEnv putLines disableV6NS cacheSize = do
     pure $ env0{logLines_ = \_ _ -> putLines, disableV6NS_ = disableV6NS, insert_ = insert, getCache_ = getCache}
 
 testNorec :: MonadIO m => Env -> Bool -> NonEmpty Address -> Domain -> TYPE -> m (Either DNSError DNSMessage)
-testNorec env = norec env noopWorkerStat
+testNorec env = norec env noopWorkerStat noMoreTCP
 
 testWorkerStat :: WorkerStatOP
 testWorkerStat = noopWorkerStat
