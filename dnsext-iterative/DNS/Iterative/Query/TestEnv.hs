@@ -41,7 +41,7 @@ newTestEnv putLines disableV6NS cacheSize = do
     pure $ env0{logLines_ = \_ _ -> putLines, disableV6NS_ = disableV6NS, insert_ = insert, getCache_ = getCache}
 
 testNorec :: MonadIO m => Env -> Bool -> NonEmpty Address -> Domain -> TYPE -> m (Either DNSError DNSMessage)
-testNorec env = norec env noopWorkerStat noMoreTCP
+testNorec env = norec env noopWorkerStat lowerCase noMoreTCP
 
 testWorkerStat :: WorkerStatOP
 testWorkerStat = noopWorkerStat
