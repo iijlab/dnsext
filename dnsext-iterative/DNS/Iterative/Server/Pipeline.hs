@@ -157,16 +157,15 @@ cacherLogic :: Env -> WorkerStatOP -> IO FromReceiver -> (ToWorker -> IO ()) -> 
 cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
     inpBS@Input{..} <- blockingRequest wstat fromReceiver
     case DNS.decode inputQuery of
-        Left e -> logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
-        {- A response is not a question.  Answering one has two servers
-           which both do it talk to each other until somebody stops them,
-           and lets anybody who can forge a source address have us send a
-           packet to whoever they name.  DEBUG rather than louder: the
-           packet costs nothing to drop and a line of log for each one
-           would cost more than the packet did. -}
+        Left e -> do
+            logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
+            logicDenied env inpBS
+        -- A response is not a query.  Answering one would make two servers reply to
+        -- each other endlessly, and send our packet to a forged source address.
         Right DNSMessage{flags = qflags}
-            | isResponse qflags ->
+            | isResponse qflags -> do
                 logLn env Log.DEBUG $ "cacher.not-a-query: " ++ inputAddr inpBS
+                logicDenied env inpBS
         Right queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh} -> do
             -- Input ByteString -> Input DNSMessage
             let blockingEnqueue_ tag = blockingEnqueue wstat $ "cacher: " ++ tag
@@ -180,15 +179,14 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
                 CResultHit vr replyMsg -> do
                     duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
                     updateHistogram_ env duration (stats_ env)
+                    bs <- evaluateEncoded env inp qeh replyMsg
                     mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheHit, QueriesAll]
-                    let bs = encodeWithTC env inputPeerInfo qeh replyMsg
                     blockingEnqueue_ "dnstap - hit" $ record env inp replyMsg bs
                     blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
                 CResultDenied _replyErr -> do
                     duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
                     updateHistogram_ env duration (stats_ env)
                     logicDenied env inp
-                    vpDelete inputPendingOp
             contextClear wstat
 
 ----------------------------------------------------------------
@@ -205,14 +203,19 @@ workerLogic env wstat fromCacher = handledLoop env "worker" $ do
     updateHistogram_ env duration (stats_ env)
     case ex of
         Right (vr, replyMsg) -> do
+            bs <- evaluateEncoded env inp qeh replyMsg
             mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
-            let bs = encodeWithTC env inputPeerInfo qeh replyMsg
             blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
             blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
         Left _e -> logicDenied env inp
     contextClear wstat
 
 ----------------------------------------------------------------
+
+-- Until encode is fixed to return its error, the pure error is caught here to apply logicDenied.
+evaluateEncoded :: Env -> Input a -> EDNSheader -> DNSMessage -> IO BS
+evaluateEncoded env inp reqEH res =
+    E.evaluate (encodeWithTC env (inputPeerInfo inp) reqEH res) `E.onException` logicDenied env inp
 
 encodeWithTC :: Env -> Peer -> EDNSheader -> DNSMessage -> BS
 encodeWithTC env peer reqEH res = handleUdpLimit (udpLimit_ env) reqEH res (handleTC peer $ \_ bs -> bs)
@@ -264,9 +267,10 @@ handleUdpLimit srvLimit reqEH res h = h udpLimit res{ednsHeader = respEH}
 
 ----------------------------------------------------------------
 
-logicDenied :: Env -> Input DNSMessage -> IO ()
-logicDenied env _inp@Input{} = do
+logicDenied :: Env -> Input a -> IO ()
+logicDenied env _inp@Input{..} = do
     mapM_ (incStats $ stats_ env) [ResolveDenied, QueriesAll]
+    vpDelete inputPendingOp
 
 {- {- not reply for deny case. -}
 let replyMsg =
