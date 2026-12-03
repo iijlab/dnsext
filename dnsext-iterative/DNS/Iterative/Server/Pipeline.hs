@@ -163,8 +163,9 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
         -- A response is not a query.  Answering one would make two servers reply to
         -- each other endlessly, and send our packet to a forged source address.
         Right DNSMessage{flags = qflags}
-            | isResponse qflags ->
+            | isResponse qflags -> do
                 logLn env Log.DEBUG $ "cacher.not-a-query: " ++ inputAddr inpBS
+                logicDenied env inpBS
         Right queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh} -> do
             -- Input ByteString -> Input DNSMessage
             let blockingEnqueue_ tag = blockingEnqueue wstat $ "cacher: " ++ tag
