@@ -40,14 +40,14 @@ noMoreTCP :: Question -> DNSMessage -> Bool
 noMoreTCP _ _ = False
 
 {- FOURMOLU_DISABLE -}
-norec :: MonadIO m => Env -> WorkerStatOP -> (Question -> DNSMessage -> Bool) -> Bool -> NonEmpty Address -> Domain -> TYPE -> m (Either DNSError DNSMessage)
-norec cxt wstat useTCP dnssecOK aservers name typ =
+norec :: MonadIO m => Env -> WorkerStatOP -> QNameCase -> (Question -> DNSMessage -> Bool) -> Bool -> NonEmpty Address -> Domain -> TYPE -> m (Either DNSError DNSMessage)
+norec cxt wstat qcase useTCP dnssecOK aservers name typ =
     liftIO $ blockingIO wstat "norec" $ bracket_ setThId closeTasks body
   where
     body = steppedWait wstat TimeoutExpired RetryLimitExceeded waitInterval axs
     axs = [(tag ++ ".q1", action), (tag ++ ".q2", action)]
     tag = let (a:|as) = aservers in show name ++ " " ++ show typ ++ ": " ++ show (a:as)
-    action = debugDelay >> norec_ 500_000 cxt wstat useTCP dnssecOK aservers name typ
+    action = debugDelay >> norec_ 500_000 cxt wstat qcase useTCP dnssecOK aservers name typ
     setThId = setThreadId wstat =<< myThreadId
     closeTasks  = clearTasks wstat
     waitInterval = 250_000
@@ -60,9 +60,9 @@ norec cxt wstat useTCP dnssecOK aservers name typ =
   * RD (Recursion Desired) must be 0 for request to authoritative server
   * EDNS must be enable for DNSSEC OK request -}
 norec_
-    :: Int -> Env -> WorkerStatOP -> (Question -> DNSMessage -> Bool) -> Bool -> NonEmpty Address
+    :: Int -> Env -> WorkerStatOP -> QNameCase -> (Question -> DNSMessage -> Bool) -> Bool -> NonEmpty Address
     -> Domain -> TYPE -> IO (Either DNSError DNSMessage)
-norec_ utimeout cxt wstat useTCP dnssecOK aservers name typ = do
+norec_ utimeout cxt wstat qcase useTCP dnssecOK aservers name typ = do
     asps@(x:|xs) <- sequence [ (,) x <$> getBlockingStatOP | x <- aservers ]
     addTasks wstat [bstat | (_, bstat) <- x:xs]
     let riActions bstatOP =
@@ -86,7 +86,7 @@ norec_ utimeout cxt wstat useTCP dnssecOK aservers name typ = do
             ]
         renv =
             ResolveEnv
-                { renvResolver      = udpTcpResolver1 useTCP
+                { renvResolver      = udpTcpResolver1 qcase useTCP
                 , renvConcurrent    = True -- should set True if multiple RIs are provided
                 , renvResolveInfos  = ris
                 }
