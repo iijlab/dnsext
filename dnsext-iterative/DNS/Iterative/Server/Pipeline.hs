@@ -179,8 +179,8 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
                 CResultHit vr replyMsg -> do
                     duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
                     updateHistogram_ env duration (stats_ env)
+                    bs <- evaluateEncoded env inp qeh replyMsg
                     mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheHit, QueriesAll]
-                    let bs = encodeWithTC env inputPeerInfo qeh replyMsg
                     blockingEnqueue_ "dnstap - hit" $ record env inp replyMsg bs
                     blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
                 CResultDenied _replyErr -> do
@@ -203,14 +203,19 @@ workerLogic env wstat fromCacher = handledLoop env "worker" $ do
     updateHistogram_ env duration (stats_ env)
     case ex of
         Right (vr, replyMsg) -> do
+            bs <- evaluateEncoded env inp qeh replyMsg
             mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
-            let bs = encodeWithTC env inputPeerInfo qeh replyMsg
             blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
             blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
         Left _e -> logicDenied env inp
     contextClear wstat
 
 ----------------------------------------------------------------
+
+-- Until encode is fixed to return its error, the pure error is caught here to apply logicDenied.
+evaluateEncoded :: Env -> Input a -> EDNSheader -> DNSMessage -> IO BS
+evaluateEncoded env inp reqEH res =
+    E.evaluate (encodeWithTC env (inputPeerInfo inp) reqEH res) `E.onException` logicDenied env inp
 
 encodeWithTC :: Env -> Peer -> EDNSheader -> DNSMessage -> BS
 encodeWithTC env peer reqEH res = handleUdpLimit (udpLimit_ env) reqEH res (handleTC peer $ \_ bs -> bs)
