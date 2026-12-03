@@ -157,7 +157,9 @@ cacherLogic :: Env -> WorkerStatOP -> IO FromReceiver -> (ToWorker -> IO ()) -> 
 cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
     inpBS@Input{..} <- blockingRequest wstat fromReceiver
     case DNS.decode inputQuery of
-        Left e -> logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
+        Left e -> do
+            logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
+            logicDenied env inpBS
         {- A response is not a question.  Answering one has two servers
            which both do it talk to each other until somebody stops them,
            and lets anybody who can forge a source address have us send a
@@ -263,7 +265,7 @@ handleUdpLimit srvLimit reqEH res h = h udpLimit res{ednsHeader = respEH}
 
 ----------------------------------------------------------------
 
-logicDenied :: Env -> Input DNSMessage -> IO ()
+logicDenied :: Env -> Input a -> IO ()
 logicDenied env _inp@Input{..} = do
     mapM_ (incStats $ stats_ env) [ResolveDenied, QueriesAll]
     vpDelete inputPendingOp
