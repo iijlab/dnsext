@@ -160,12 +160,8 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
         Left e -> do
             logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
             logicDenied env inpBS
-        {- A response is not a question.  Answering one has two servers
-           which both do it talk to each other until somebody stops them,
-           and lets anybody who can forge a source address have us send a
-           packet to whoever they name.  DEBUG rather than louder: the
-           packet costs nothing to drop and a line of log for each one
-           would cost more than the packet did. -}
+        -- A response is not a query.  Answering one would make two servers reply to
+        -- each other endlessly, and send our packet to a forged source address.
         Right DNSMessage{flags = qflags}
             | isResponse qflags ->
                 logLn env Log.DEBUG $ "cacher.not-a-query: " ++ inputAddr inpBS
