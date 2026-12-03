@@ -188,7 +188,6 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
                     duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
                     updateHistogram_ env duration (stats_ env)
                     logicDenied env inp
-                    vpDelete inputPendingOp
             contextClear wstat
 
 ----------------------------------------------------------------
@@ -265,8 +264,9 @@ handleUdpLimit srvLimit reqEH res h = h udpLimit res{ednsHeader = respEH}
 ----------------------------------------------------------------
 
 logicDenied :: Env -> Input DNSMessage -> IO ()
-logicDenied env _inp@Input{} = do
+logicDenied env _inp@Input{..} = do
     mapM_ (incStats $ stats_ env) [ResolveDenied, QueriesAll]
+    vpDelete inputPendingOp
 
 {- {- not reply for deny case. -}
 let replyMsg =
