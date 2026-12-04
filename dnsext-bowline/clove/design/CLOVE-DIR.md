@@ -26,6 +26,7 @@ clove が `clove-dir` に何を置き、どう使うかに関する設計書で�
 | `upstream-serial` | 上流から受け取って署名するゾーン | 上流のシリアル | 0644 |
 | `<作った時刻>.ksk` | 署名するゾーン | KSK | 0600 |
 | `<作った時刻>.zsk` | 署名するゾーン | ZSK | 0600 |
+| `down` | 対象のドメイン名を持つゾーン | DOWN のアドレス。運用者が書く（[GSLB.md](GSLB.md)） | |
 
 - シリアルについては [SERIAL.md](SERIAL.md)、鍵については [ZSK.md](ZSK.md) と [KSK.md](KSK.md) を参照してください。
 - 鍵ファイルの名前は、作った時刻（ローカル時刻）を `YYYY-MM-DD-HH:MM:SS` の形にしたものです。
@@ -45,3 +46,4 @@ clove が `clove-dir` に何を置き、どう使うかに関する設計書で�
 | `upstream-serial` | 次の読み込みで、上流からゾーン全体を一度受け取る |
 | `.ksk` と `.zsk` | [ZSK.md](ZSK.md) と [KSK.md](KSK.md) を参照 |
 | `.tmp` | 何も起きない |
+| `down` | 次の読み込みで、DOWN のアドレスが無いものとして署名し直す |
