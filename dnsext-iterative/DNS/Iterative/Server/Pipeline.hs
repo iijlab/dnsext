@@ -39,6 +39,7 @@ module DNS.Iterative.Server.Pipeline (
     logLn,
     retryUntil,
     graceMicro,
+    catchSync,
     exceptionCase,
 ) where
 
@@ -722,6 +723,13 @@ waitVcInput VcSession{..} = do
 --   in microseconds.
 graceMicro :: Int
 graceMicro = 1000
+
+-- | Catches synchronous exceptions only.
+--   Asynchronous exceptions are thrown again.
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync action handler = action `E.catch` \e -> case E.fromException e of
+    Just (SomeAsyncException _) -> throwIO e
+    Nothing -> handler e
 
 {- FOURMOLU_DISABLE -}
 --   eof       timeout   pending     avail       sender-loop
