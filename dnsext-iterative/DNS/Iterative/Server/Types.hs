@@ -113,6 +113,9 @@ data VcServerConfig = VcServerConfig
     , vc_early_data_size :: Int
     , vc_interface_automatic :: Bool
     , vc_stop :: Stopper
+    , vc_drain :: [Socket] -> IO Bool
+    -- ^ Whether a QUIC server answers the queries already received once
+    --   stopped: when no next generation takes its sockets over.
     }
 
 withLocationIOE :: String -> IO a -> IO a

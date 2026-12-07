@@ -32,11 +32,13 @@ http3Servers VcServerConfig{..} synth env toCacher ss = do
     -- fixme: withLocationIOE naming
     when vc_interface_automatic $ mapM_ setPktInfo ss
     name <- mapM socketName ss <&> \xs -> show xs ++ "/h3"
-    let http3server =
-            withLocationIOE name $ stoppable vc_stop $ \install ->
+    let http3server = withLocationIOE name $ do
+            sessions <- newSessions
+            stoppableDraining vc_stop (vc_drain ss) sessions $ \draining install ->
                 QUIC.runWithSockets ss sconf{QUIC.scInstallShutdownHandler = install} $ \conn ->
-                    H3.runIO conn H3.defaultConfig
-                    $ doHTTP name sbracket incQuery env toCacher H3 synth foldCached foldIterative
+                    -- Stopping sends GOAWAY; the requests already received are answered.
+                    withSession sessions $
+                        H3.runIOGracefully conn H3.defaultConfig (doHTTP name sbracket incQuery env toCacher H3 synth foldCached foldIterative) draining
     return [http3server]
   where
     (_synth, foldCached, foldIterative) = extendSynthesis synth

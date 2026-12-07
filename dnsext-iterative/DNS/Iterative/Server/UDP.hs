@@ -39,6 +39,9 @@ data UdpServerConfig = UdpServerConfig
     { udp_interface_automatic :: Bool
     , udp_stop :: STM ()
     -- ^ Succeeding once the server is told to stop.
+    , udp_drain :: Socket -> IO Bool
+    -- ^ Whether the queries already arrived are answered once stopped:
+    --   when no next generation takes the socket over.
     }
 
 ----------------------------------------------------------------
@@ -63,6 +66,8 @@ udpServer UdpServerConfig{..} env synth foldCached foldIterative toCacher s = do
     -- Queries received before the stop are answered.
     pendings <- newTVarIO Set.empty
     counter <- newIORef 0
+    -- The queries read in the drain window and not yet handed on.
+    draining <- newIORef Nothing
     recvDone <- newTVarIO False
     senderDone <- newTVarIO False
     let newPending = do
@@ -73,8 +78,31 @@ udpServer UdpServerConfig{..} env synth foldCached foldIterative toCacher s = do
         toSender x = atomically $ writeTBQueue qs x `orElse` (readTVar senderDone >>= check)
         -- The sender ends after the receiver, once no query is pending.
         fromX = atomically $ (Just <$> readTBQueue qs) `orElse` (Nothing <$ (readTVar recvDone >>= check >> answered))
-        -- Stopping ends the receiving.
-        recv = either (const $ return Nothing) received =<< NSB.recvMsgWith s 2048 2048 0 udp_stop
+        recvOr = NSB.recvMsgWith s 2048 2048 0
+        recv = do
+            d <- readIORef draining
+            case d of
+                Just xs -> case xs of
+                    [] -> return Nothing
+                    x : rest -> writeIORef draining (Just rest) >> received x
+                Nothing -> do
+                    r <- recvOr udp_stop
+                    case r of
+                        Right x -> received x
+                        Left () -> do
+                            drain <- udp_drain s
+                            if drain
+                                then (drained >>= writeIORef draining . Just) >> recv
+                                else return Nothing
+        -- The queries which had arrived at the stop, bounded by the drain
+        -- window so that a steady flow does not keep the server running.
+        drained = do
+            window <- registerDelay drainWindow
+            let loop acc = do
+                    grace <- registerDelay 1000
+                    r <- recvOr $ (readTVar grace >>= check) `orElse` (readTVar window >>= check)
+                    either (const $ return $ reverse acc) (loop . (: acc)) r
+            loop []
         received (peersa, bs, cmsgs, _) = do
             incStatsUDP53 peersa (stats_ env)
             return $ Just (bs, PeerInfoUDP peersa cmsgs)
@@ -85,6 +113,10 @@ udpServer UdpServerConfig{..} env synth foldCached foldIterative toCacher s = do
         sender = senderLogic env send fromX `finally` atomically (writeTVar senderDone True)
         receiver' = receiver `finally` atomically (writeTVar recvDone True)
     return [TAsync.concurrently_ "bw.udp-send" sender "bw.udp-recv" receiver']
+
+-- | How long a stopping server reads the queries already arrived (microseconds).
+drainWindow :: Int
+drainWindow = 100000
 
 setPktInfo :: Socket -> IO ()
 setPktInfo s = do
