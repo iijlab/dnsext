@@ -478,27 +478,27 @@ receiverVCnonBlocking name env lim vcs@VcSession{..} peerInfo recvN onRecv toCac
             toCacher $ mkInput_ bs peerInfo pop ts
 
 receiverLogic
-    :: Env -> SockAddr -> IO (BS, Peer) -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
+    :: Env -> SockAddr -> IO (Maybe (BS, Peer)) -> IO VcPendingOp -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
     -> (forall b . DNSQuery b -> FoldResponse IO b)
     -> (forall b . FoldResponse IO b)
     -> IO ()
 receiverLogic
     env
-    mysa recv toCacher toSender dox synth
+    mysa recv newPending toCacher toSender dox synth
     foldCached foldIterative
     =
-    handledLoop env "receiverUDP" $ void $
-    receiverLogic' env mysa recv toCacher toSender dox synth foldCached foldIterative
+    handledLoopWhile env "receiverUDP" $
+    maybe (pure False) (\x -> True <$ receiverLogic' env mysa (pure x) newPending toCacher toSender dox synth foldCached foldIterative) =<< recv
 
 receiverLogic'
     :: Env
-    -> SockAddr -> IO (BS, Peer) -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
+    -> SockAddr -> IO (BS, Peer) -> IO VcPendingOp -> (ToCacher -> IO ()) -> (ToSender -> IO ()) -> DoX -> Synthesis
     -> (forall b . DNSQuery b -> FoldResponse IO b)
     -> (forall b . FoldResponse IO b)
     -> IO Bool
 receiverLogic'
     env
-    mysa recv toCacher toSender dox synth
+    mysa recv newPending toCacher toSender dox synth
     foldCached foldIterative
     = do
     (bs, peerInfo) <- recv
@@ -506,7 +506,8 @@ receiverLogic'
     if bs == ""
         then return False
         else do
-            toCacher $ mkInput mysa toSender dox synth foldCached foldIterative bs peerInfo noPendingOp ts
+            pending <- newPending
+            toCacher $ mkInput mysa toSender dox synth foldCached foldIterative bs peerInfo pending ts
             return True
 
 noPendingOp :: VcPendingOp
@@ -543,14 +544,15 @@ senderVC name env vcs send fromX =
     step = E.bracket fromX finalize $ \(Output bs _ peerInfo) -> send bs peerInfo
     finalize (Output _ VcPendingOp{..} _) = vpDelete
 
-senderLogic :: Env -> (BS -> Peer -> IO ()) -> IO FromX -> IO ()
+senderLogic :: Env -> (BS -> Peer -> IO ()) -> IO (Maybe FromX) -> IO ()
 senderLogic env send fromX =
-    handledLoop env "senderUDP" $ senderLogic' send fromX
+    handledLoopWhile env "senderUDP" $
+    maybe (pure False) (\x -> True <$ senderLogic' send (pure x)) =<< fromX
 
 senderLogic' :: (BS -> Peer -> IO ()) -> IO FromX -> IO ()
-senderLogic' send fromX = do
-    Output bs _ peerInfo <- fromX
-    send bs peerInfo
+senderLogic' send fromX = E.bracket fromX finalize $ \(Output bs _ peerInfo) -> send bs peerInfo
+  where
+    finalize (Output _ VcPendingOp{..} _) = vpDelete
 
 ----------------------------------------------------------------
 
@@ -773,17 +775,6 @@ handledLoopWhile env tag body = loop
     takeEx e
         | Just (SomeAsyncException _) <- E.fromException e  = throwIO e
         | otherwise                                         = pure True
-{- FOURMOLU_ENABLE -}
-
-{- FOURMOLU_DISABLE -}
-handledLoop :: Env -> String -> IO () -> IO ()
-handledLoop env tag body = forever $ handle (\e -> loggingExp env Log.DEBUG tag e >> takeEx e) body
-  where
-    -- SomeException: asynchronous exceptions are re-thrown
-    takeEx :: SomeException -> IO ()
-    takeEx e
-        | Just (SomeAsyncException _) <- E.fromException e  = throwIO e
-        | otherwise                                         = pure ()
 {- FOURMOLU_ENABLE -}
 
 warnOnError :: Env -> String -> SomeException -> IO ()
