@@ -126,6 +126,7 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
     recvAnswer ident recv tx = do
         ans <- recv
         now <- ractionGetTime
+        let errLogs n e s = ["udpResolver1.recvAnswer: " ++ n ++ ": e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
         case decodeAt now ans of
             Left e -> do
                 ractionLog Log.DEBUG Nothing $
@@ -133,7 +134,7 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                             | w >= 16 = showHex w
                             | otherwise = ('0' :) . showHex w
                         dumpBS = ("\"" ++) . (++ "\"") . foldr (\w s -> "\\x" ++ showHex8 w s) "" . BS.unpack
-                     in ["udpResolver1.recvAnswer: decodeAt Left: ", show rinfoIP ++ ", ", dumpBS ans]
+                     in errLogs "decodeAt Left" e (dumpBS ans)
                 E.throwIO e
             Right msg ->
                 casesResp q ident msg mismatch match
@@ -147,11 +148,8 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                             , replyTxBytes = tx
                             , replyRxBytes = rx
                             }
-                mismatch _e = do
-                    ractionLog
-                        Log.DEBUG
-                        Nothing
-                        ["udpResolver1.recvAnswer: casesResp error: ", show rinfoIP, ", ", show msg]
+                mismatch e = do
+                    ractionLog Log.DEBUG Nothing $ errLogs "casesResp error" e $ show msg
                     recvAnswer ident recv tx
 
     open = do
