@@ -30,16 +30,6 @@ import qualified Network.Socket.ByteString as NSB
 -- this package
 import DNS.Iterative.Imports
 
-caseNoEDNS :: Reply -> QueryControls -> Maybe QueryControls
-caseNoEDNS rply qctl0
-    | rc == FormatErr && eh == NoEDNS && qctl /= qctl0 = Just qctl
-    | otherwise = Nothing
-  where
-    ans = replyDNSMessage rply
-    rc = rcode ans
-    eh = ednsHeader ans
-    qctl = ednsEnabled FlagClear <> qctl0
-
 {- FOURMOLU_DISABLE -}
 -- | Check response for a matching identifier and question.
 casesResp :: Question -> Identifier -> DNSMessage -> (DNSError -> a) -> a -> a
