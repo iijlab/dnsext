@@ -143,8 +143,10 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                         dumpBS = ("\"" ++) . (++ "\"") . foldr (\w s -> "\\x" ++ showHex8 w s) "" . BS.unpack
                      in ["udpResolver1.recvAnswer: decodeAt Left: ", show rinfoIP ++ ", ", dumpBS ans]
                 E.throwIO e
-            Right msg
-                | checkResp q ident msg -> do
+            Right msg ->
+                casesResp q ident msg mismatch match
+              where
+                match = do
                     let rx = BS.length ans
                     return $
                         Reply
@@ -153,12 +155,11 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                             , replyTxBytes = tx
                             , replyRxBytes = rx
                             }
-                -- Just ignoring a wrong answer.
-                | otherwise -> do
+                mismatch _e = do
                     ractionLog
                         Log.DEBUG
                         Nothing
-                        ["udpResolver1.recvAnswer: checkResp error: ", show rinfoIP, ", ", show msg]
+                        ["udpResolver1.recvAnswer: casesResp error: ", show rinfoIP, ", ", show msg]
                     recvAnswer ident recv tx
 
     open = do
@@ -217,8 +218,9 @@ vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0
         now <- ractionGetTime
         case decodeAt now bs of
             Left e -> E.throwIO e
-            Right msg -> case checkRespM q ident msg of
-                Nothing ->
+            Right msg -> casesResp q ident msg E.throwIO match
+              where
+                match =
                     return $
                         Reply
                             { replyTag = tag
@@ -226,7 +228,6 @@ vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0
                             , replyTxBytes = tx
                             , replyRxBytes = BS.length bs
                             }
-                Just err -> E.throwIO err
 
 withSockBucket :: Socket -> (Int -> IO a) -> IO a
 withSockBucket sock k = do
