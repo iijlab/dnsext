@@ -5,7 +5,7 @@
 module DNS.Iterative.Server.QUIC where
 
 -- GHC packages
-import Control.Concurrent.STM (atomically, orElse, retry)
+import Control.Concurrent.STM (atomically, orElse)
 
 -- dnsext-utils
 import qualified DNS.ThreadAsync as TAsync
@@ -37,8 +37,9 @@ quicServers VcServerConfig{..} synth env toCacher ss = do
     -- fixme: withLocationIOE naming
     when vc_interface_automatic $ mapM_ setPktInfo ss
     let quicserver = withLocationIOE "QUIC" $
-            stoppable vc_stop $ \install ->
-                QUIC.runWithSockets ss sconf{scInstallShutdownHandler = install} go
+            stoppableDraining vc_stop (vc_drain ss) $ \sessions draining install ->
+                QUIC.runWithSockets ss sconf{scInstallShutdownHandler = install} $
+                    withSession sessions . go draining
     return [quicserver]
   where
     (_synth, foldCached, foldIterative) = extendSynthesis synth
@@ -46,12 +47,12 @@ quicServers VcServerConfig{..} synth env toCacher ss = do
     sconf = getServerConfig vc_credentials vc_session_manager "doq" (vc_idle_timeout * 1_000 + quicDeferMills) env
     quicDeferMills = 20 {- deferral until an exception is raised from quic library -}
     maxSize = fromIntegral vc_query_max_size
-    go conn = sessionStatsDoQ (stats_ env) $ do
+    go draining conn = sessionStatsDoQ (stats_ env) $ do
         info <- QUIC.getConnectionInfo conn
         let mysa = QUIC.localSockAddr info
             peersa = QUIC.remoteSockAddr info
             waitInput = return $ QUIC.waitAcceptableSTM conn
-        (vcSess, toSender, fromX) <- initVcSession waitInput retry
+        (vcSess, toSender, fromX) <- initVcSession waitInput draining
         withVcTimer tmicro (atomically $ enableVcTimeout $ vcTimeout_ vcSess) $ \vcTimer -> do
             let recv = do
                     ended <- atomically $
@@ -95,6 +96,7 @@ getServerConfig creds sm alpn tmills env =
         , scSessionManager = sm
         , QUIC.scParameters = (QUIC.scParameters QUIC.defaultServerConfig){QUIC.maxIdleTimeout = fromIntegral tmills}
         , QUIC.scKeyLog = putSSLKeyLog_ env
-        , -- A stop closes the connections immediately.
+        , -- 'stoppableDraining' handles draining. So the QUIC library
+          -- closes the connections immediately on stop.
           QUIC.scShutdownGrace = 0
         }

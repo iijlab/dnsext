@@ -18,12 +18,15 @@ import qualified GHC.Conc.Sync as GHC
 import GHC.Conc.Sync (labelThread)
 
 -- base
-import Control.Concurrent (ThreadId, myThreadId, threadDelay)
+import Control.Concurrent (ThreadId, myThreadId)
 import qualified Control.Concurrent as Concurrent
+import Control.Concurrent.STM
 import Control.Monad
 import Data.List
 import Data.Maybe
 import Debug.Trace (traceEventIO)
+
+import DNS.ThreadAsync (deadlineSTM)
 
 showTid :: ThreadId -> String
 showTid tid = stripTh $ show tid
@@ -47,7 +50,8 @@ setThreadLabel name = do
 
 getThreadLabel :: IO String
 dumpThreads :: IO [String]
-dumper :: ([String] -> IO ()) -> IO ()
+-- | Dumps the threads every 3 seconds until the 'STM' action succeeds.
+dumper :: ([String] -> IO ()) -> STM () -> IO ()
 
 #if __GLASGOW_HASKELL__ >= 906
 
@@ -71,23 +75,29 @@ dumpThreads = do
         pure (name, val)
     width = 24
 
-dumper putLines = forever $ do
-    putLines . (++ ["----------------------------------------"]) =<< dumpThreads
-    threadDelay interval
+dumper putLines stop = loop
   where
-    interval = 3 * 1000 * 1000
+    loop = do
+        putLines . (++ ["----------------------------------------"]) =<< dumpThreads
+        stopped <- stoppedWithin (3 * 1000 * 1000) stop
+        unless stopped loop
 
 #else
 
 getThreadLabel = pure "<thread-label not supported>"
 dumpThreads = pure ["<not supported>"]
-dumper _ = forever $ threadDelay interval
-  where
-    interval = 3 * 1000 * 1000
+dumper _ stop = void $ atomically stop
 
 #endif
 
 ---
+
+-- | Waits for the interval or for the 'STM' action.
+--   Returns 'True' if the 'STM' action succeeded.
+stoppedWithin :: Int -> STM () -> IO Bool
+stoppedWithin usec stop = do
+    late <- deadlineSTM usec
+    atomically $ (True <$ stop) `orElse` (False <$ late)
 
 listThreads :: IO [ThreadId]
 threadLabel :: ThreadId -> IO (Maybe String)

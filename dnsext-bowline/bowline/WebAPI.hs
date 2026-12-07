@@ -91,5 +91,8 @@ bindAPIs Config{..}
         return sock
 {- FOURMOLU_ENABLE -}
 
-run :: Control -> Socket -> IO ()
-run mng sock = E.finally (runSettingsSocket defaultSettings sock $ app mng) (close sock)
+-- | Requests in progress when the web API is stopped are given a second to finish.
+run :: Control -> (IO () -> IO ()) -> Socket -> IO ()
+run mng install sock = E.finally (runSettingsSocket settings sock $ app mng) (close sock)
+  where
+    settings = setInstallShutdownHandler install $ setGracefulShutdownTimeout (Just 1) defaultSettings
