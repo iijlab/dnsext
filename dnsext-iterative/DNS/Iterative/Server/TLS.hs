@@ -11,7 +11,7 @@ where
 -- GHC packages
 import Control.Applicative
 import Control.Concurrent.STM
-import Control.Exception (finally)
+import Control.Exception (finally, throwIO)
 import Control.Monad
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -78,7 +78,12 @@ tlsServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
                 let onRecv bs = do
                         checkReceived vc_slowloris_size vcTimer bs
                         incStatsDoT peersa (stats_ env)
-                let send = getSendVC vcTimer $ \bs _ -> DNS.sendVC (H2.sendMany backend) bs
+                -- A send to a peer which stops reading gives up after the idle timeout.
+                let sendTLS bss = do
+                        late <- registerDelay tmicro
+                        H2.sendManyWith backend bss (readTVar late >>= check)
+                            >>= either (\_ -> throwIO DNS.GaveUp) return
+                    send = getSendVC vcTimer $ \bs _ -> DNS.sendVC sendTLS bs
                     hrecv = exceptionCase $ \es -> logLn env Log.DEMO ("tls-recv: " ++ es)
                     receiver = hrecv $ receiverVCnonBlocking "tls-recv" env maxSize vcSess peerInfo recv onRecv toCacher
                                $ mkInput mysa toSender DoT synth foldCached foldIterative
