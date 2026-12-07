@@ -46,6 +46,7 @@ import Network.TLS (Credentials (..), SessionManager)
 
 -- this package
 import DNS.Iterative.Query (DNSQuery, Env, FoldResponse)
+import DNS.Iterative.Server.Stop (Stopper)
 
 data SuperStream = StreamH2 H2I.Stream | StreamQUIC QUIC.Stream deriving (Show)
 
@@ -111,6 +112,7 @@ data VcServerConfig = VcServerConfig
     , vc_session_manager :: SessionManager
     , vc_early_data_size :: Int
     , vc_interface_automatic :: Bool
+    , vc_stop :: Stopper
     }
 
 withLocationIOE :: String -> IO a -> IO a

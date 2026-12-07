@@ -5,7 +5,7 @@
 module DNS.Iterative.Server.QUIC where
 
 -- GHC packages
-import Control.Concurrent.STM (atomically, isEmptyTQueue)
+import Control.Concurrent.STM (atomically, isEmptyTQueue, retry)
 
 -- dnsext-utils
 import qualified DNS.ThreadAsync as TAsync
@@ -50,7 +50,7 @@ quicServers VcServerConfig{..} synth env toCacher ss = do
             waitInput = return $ do
                 isEmpty <- isEmptyTQueue $ QUIC.inputQ conn
                 retryUntil $ not isEmpty
-        (vcSess, toSender, fromX) <- initVcSession waitInput
+        (vcSess, toSender, fromX) <- initVcSession waitInput retry
         withVcTimer tmicro (atomically $ enableVcTimeout $ vcTimeout_ vcSess) $ \vcTimer -> do
             let recv = do
                     strm <- QUIC.acceptStream conn
