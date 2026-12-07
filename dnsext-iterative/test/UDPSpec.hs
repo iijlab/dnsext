@@ -42,4 +42,5 @@ spec = describe "a UDP server" $ do
         UdpServerConfig
             { udp_interface_automatic = False
             , udp_stop = retry
+            , udp_drain = const $ return False
             }

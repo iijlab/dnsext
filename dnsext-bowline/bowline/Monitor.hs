@@ -3,14 +3,18 @@
 
 module Monitor (
     bindMonitor,
+    monitorAddrs,
     monitors,
 ) where
 
 -- GHC packages
 import Control.Applicative ((<|>))
-import Control.Concurrent (forkFinally, getNumCapabilities, threadWaitRead)
-import Control.Concurrent.Async (waitSTM)
-import Control.Concurrent.STM (STM, atomically)
+import Control.Concurrent (getNumCapabilities, threadWaitReadSTM)
+import Control.Concurrent.Async (Async, pollSTM, waitCatch, waitSTM)
+import Control.Concurrent.STM (STM, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as C8
+import Data.IORef
 import Control.Exception (SomeException, throwIO)
 import qualified Control.Exception as E
 import Control.Monad
@@ -19,20 +23,18 @@ import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Char (toUpper)
 import Data.Functor (($>))
 import Data.List (find, isInfixOf)
+import Data.Maybe (isJust, isNothing)
 import Foreign.Ptr (FunPtr, castFunPtrToPtr)
 import System.IO (
     Handle,
     IOMode (ReadWriteMode),
     hClose,
     hFlush,
-    hGetLine,
-    hIsEOF,
     hPutStr,
     hPutStrLn,
-    stdin,
     stdout,
  )
-import System.IO.Error (tryIOError)
+import System.IO.Error (isEOFError, tryIOError)
 import Text.Read (readMaybe)
 
 -- dnsext-* packages
@@ -53,9 +55,11 @@ import Network.Socket (
     SockAddr,
     Socket,
     SocketOption (KeepAlive, SockOpt),
-    SocketType (Stream),
+    SocketType (..),
  )
-import System.Posix (getEffectiveGroupID, getEffectiveUserID)
+import System.Posix (dup, getEffectiveGroupID, getEffectiveUserID, stdInput)
+import qualified System.Posix.IO.ByteString as P
+import qualified Network.Socket.ByteString as NSB
 
 -- this package
 import Config
@@ -93,9 +97,14 @@ qaction :: IO Bool -> Command
 qaction = QuitCmd . QAction
 
 {- FOURMOLU_DISABLE -}
-bindMonitor :: Config -> Env -> IO ([(Socket, SockAddr)], [String])
-bindMonitor Config{..} env = do
-    ais  <- ainfosSkipError putStrLn Stream (fromIntegral cnf_monitor_port) cnf_monitor_addrs
+-- | The addresses given by `monitor-addrs` and `monitor-port`.
+monitorAddrs :: (String -> IO ()) -> Config -> IO [AddrInfo]
+monitorAddrs logLn Config{..} = ainfosSkipError logLn Stream (fromIntegral cnf_monitor_port) cnf_monitor_addrs
+
+-- | The action takes a socket over from the previous generation.
+bindMonitor :: ((SocketType, SockAddr) -> IO (Maybe Socket)) -> Config -> Env -> IO ([(Socket, SockAddr)], [String])
+bindMonitor inherit conf@Config{..} env = do
+    ais  <- monitorAddrs putStrLn conf
     result . unzip <$> mapM servSock ais
   where
     kaNoAvails hasSock = [unwords $ "no-avail sockopts:" : map show keepNotAvails | hasSock]
@@ -104,12 +113,14 @@ bindMonitor Config{..} env = do
     v6only  sock  S.SockAddrInet6 {} = S.setSocketOption sock S.IPv6Only 1
     v6only _sock  _                  = pure ()
     servSock ai@AddrInfo{addrAddress = a} = withLocationIOE (show a ++ "/mon") $ do
-        sock <- S.socket (addrFamily ai) (addrSocketType ai) (addrProtocol ai)
-        v6only sock a
-        S.setSocketOption sock S.ReuseAddr 1
+        inherited <- inherit (addrSocketType ai, a)
+        sock <- maybe (S.socket (addrFamily ai) (addrSocketType ai) (addrProtocol ai)) return inherited
+        let fresh = when (isNothing inherited)
+        fresh $ v6only sock a
+        fresh $ S.setSocketOption sock S.ReuseAddr 1
         let enableKeepAlive = setSocketKeepAlive sock cnf_monitor_keep_interval
         ka <- keepAliveAvail (pure "no-avail") (enableKeepAlive $> "enabled")
-        S.bind sock a
+        fresh $ S.bind sock a
         let monInfo1 = unwords ["monitor:", show a, "<keepalive-" ++ ka ++ ">"]
         logLn Log.INFO monInfo1 $> ((sock, a), monInfo1)
 {- FOURMOLU_ENABLE -}
@@ -143,44 +154,57 @@ monitors
 monitors conf env mng@Control{..} gch srvInfo ps monInfo =
     [runStdConsole | cnf_monitor_stdio conf] ++ [monitorServer s | (s, _) <- ps]
   where
-    runStdConsole = console conf env mng gch srvInfo monInfo stdin stdout "<std>"
+    runStdConsole = console conf env mng gch srvInfo monInfo stdinInput stdout "<std>"
     logLn level = logLines_ env level Nothing . (: [])
     handle :: (IOError -> IO a) -> IO a -> IO a
     handle onError = either onError return <=< tryIOError
+    shut sock = void $ tryIOError $ S.shutdown sock S.ShutdownBoth
     monitorServer s = do
-        let step = do
-                socketWaitRead s
-                (sock, addr) <- S.accept s
-                sockh <- S.socketToHandle sock ReadWriteMode
-                let repl = console conf env mng gch srvInfo monInfo sockh sockh $ show addr
-                void $ forkFinally repl (\_ -> hClose sockh)
+        -- Monitor sessions; a socket is closed only after its session has ended.
+        sessions <- newTVarIO ([] :: [(Socket, Async ())])
+        let accepted (sock, addr) = do
+                let input = Input (S.waitAndCancelReadSocketSTM sock) (NSB.recv sock 4096)
+                dupSock <- S.mkSocket =<< S.withFdSocket sock (fmap fromIntegral . dup . fromIntegral)
+                sockh <- S.socketToHandle dupSock ReadWriteMode
+                let repl = console conf env mng gch srvInfo monInfo input sockh $ show addr
+                a <- TAsync.async "bw.monitor-session" $ repl `E.finally` (hClose sockh `E.finally` shut sock)
+                atomically $ modifyTVar' sessions ((sock, a) :)
+            reap = do
+                ended <- atomically $ do
+                    xs <- mapM (\x -> (,) x . isJust <$> pollSTM (snd x)) =<< readTVar sessions
+                    writeTVar sessions [x | (x, False) <- xs]
+                    pure [sock | ((sock, _), True) <- xs]
+                mapM_ S.close ended
+            step = reap >> (mapM accepted =<< S.acceptWith s waitQuit)
             loop =
                 either (const $ return ()) (const loop)
-                    =<< withWait
-                        waitQuit
-                        (handle (logLn Log.INFO . ("monitor io-error: " ++) . show) step)
+                    =<< handle ((Right () <$) . logLn Log.INFO . ("monitor io-error: " ++) . show) step
+            -- Sessions end even when their peer stops reading.
+            stopSessions = do
+                xs <- readTVarIO sessions
+                mapM_ (shut . fst) xs
+                mapM_ (\(sock, a) -> waitCatch a >> S.close sock) xs
         S.listen s 5
-        loggingException (logLn Log.INFO) loop
+        loggingException (logLn Log.INFO) loop `E.finally` stopSessions
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
 console
     :: Config -> Env -> Control -> GlobalCache -> [String]
-    -> [String] -> Handle -> Handle -> String -> IO ()
-console conf env ctl@Control{..} GlobalCache{gcacheControl=CacheControl{..}} srvInfo monInfo inH outH ainfo = do
-    let input = do
-            s <- hGetLine inH
+    -> [String] -> Input -> Handle -> String -> IO ()
+console conf env ctl@Control{..} GlobalCache{gcacheControl=CacheControl{..}} srvInfo monInfo inp outH ainfo = do
+    readLine <- lineReader inp waitQuit
+    let run s = do
             let err = hPutStrLn outH ("monitor error: " ++ ainfo ++ ": command parse error: " ++ show s)
             maybe (err $> False) runCmd $ parseCmd $ words s
 
-        step = do
-            eof <- hIsEOF inH
-            if eof then return True else input
-
+        -- Quitting ends the console, whether it waits for a command or runs one.
         repl = do
             hPutStr outH "monitor> " *> hFlush outH
-            either (const $ return ()) (\exit -> unless exit repl)
-                =<< withWait waitQuit (handle (($> False) . logLn . ("monitor console io-error: " ++) . show) step)
+            ml <- handle (($> Nothing) . logLn . ("monitor console io-error: " ++) . show) readLine
+            forM_ ml $ \s ->
+                either (const $ return ()) (\exit -> unless exit repl)
+                    =<< withWait waitQuit (handle (($> False) . logLn . ("monitor console io-error: " ++) . show) (run s))
 
     mapM_ outLn =<< getShowParam'
     loggingException logLn repl
@@ -294,7 +318,41 @@ loggingException logging action = E.try action >>= either left pure
   where
     -- SomeException: asynchronous exceptions are re-thrown
     left :: SomeException -> IO b
-    left e = logging ("Monitor: un-expected exception: " ++ show e) >> throwIO e
+    left e
+        -- Being stopped is expected.
+        | Just (E.SomeAsyncException _) <- E.fromException e = throwIO e
+        | otherwise = logging ("Monitor: un-expected exception: " ++ show e) >> throwIO e
+
+-- | The input of a monitor console: stdin or a monitor connection.
+data Input = Input (IO (STM (), IO ())) (IO BS.ByteString)
+
+stdinInput :: Input
+stdinInput = Input (threadWaitReadSTM stdInput) recv
+  where
+    recv = P.fdRead stdInput 4096 `E.catch` \e -> if isEOFError e then return BS.empty else throwIO e
+
+-- | Reading a line, 'Nothing' at the end or once the 'STM' action fires.
+lineReader :: Input -> STM () -> IO (IO (Maybe String))
+lineReader (Input waitReadable recv) quit = do
+    ref <- newIORef BS.empty
+    let loop = do
+            buf <- readIORef ref
+            case C8.elemIndex '\n' buf of
+                Just i -> do
+                    writeIORef ref $ BS.drop (i + 1) buf
+                    return $ Just $ C8.unpack $ BS.take i buf
+                Nothing -> do
+                    (readable, cancel) <- waitReadable
+                    ok <- atomically ((True <$ readable) <|> (False <$ quit)) `E.finally` cancel
+                    if not ok
+                        then return Nothing
+                        else do
+                            bs <- recv
+                            -- The last line may come without a newline.
+                            if BS.null bs
+                                then writeIORef ref BS.empty $> if BS.null buf then Nothing else Just (C8.unpack buf)
+                                else writeIORef ref (buf <> bs) >> loop
+    return loop
 
 withWait :: STM a -> IO b -> IO (Either a b)
 withWait qstm blockAct =
@@ -302,9 +360,6 @@ withWait qstm blockAct =
         atomically $
             (Left <$> qstm)
                 <|> (Right <$> waitSTM a)
-
-socketWaitRead :: Socket -> IO ()
-socketWaitRead sock = S.withFdSocket sock $ threadWaitRead . fromIntegral
 
 {- FOURMOLU_DISABLE -}
 getShowParam :: Config -> [String] -> [String] -> IO [String]

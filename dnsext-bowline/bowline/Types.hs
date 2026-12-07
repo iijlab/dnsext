@@ -49,7 +49,7 @@ data Control = Control
     , waitQuit :: STM ()
     , reloadSuccess :: ReloadCmd -> IO ()
     , reloadFailure :: ReloadCmd -> IO ()
-    , getCommandAndClear :: IO QuitCmd
+    , getCommand :: IO QuitCmd
     , setCommand :: QuitCmd -> IO ()
     }
 
@@ -67,7 +67,7 @@ newControl readConfig = do
             , waitQuit = readTVar qRef >>= guard
             , reloadSuccess = \_ -> pure ()
             , reloadFailure = \_ -> pure ()
-            , getCommandAndClear = atomicModifyIORef' ref (\x -> (Quit, x))
+            , getCommand = readIORef ref
             , setCommand = atomicWriteIORef ref
             }
 
