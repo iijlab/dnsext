@@ -11,16 +11,16 @@ where
 -- GHC packages
 import Control.Applicative
 import Control.Concurrent.STM
-import Control.Exception (finally, throwIO)
+import Control.Exception (SomeAsyncException (..), SomeException, catch, finally, fromException, throwIO)
 import Control.Monad
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import qualified Data.IntSet as Set
 import Data.Functor
 
 -- dnsext-utils
 import qualified DNS.Log as Log
 import qualified DNS.ThreadAsync as TAsync
-import qualified DNS.ThreadStats as TStat
 import DNS.Transport.Types
 
 -- dnsext-do53 packages
@@ -32,6 +32,7 @@ import qualified Network.HTTP2.TLS.Server as H2
 -- this package
 import DNS.Iterative.Internal (DNSQuery, FoldResponse, Env (..))
 import DNS.Iterative.Server.Pipeline
+import DNS.Iterative.Server.Stop
 import DNS.Iterative.Server.Types
 import DNS.Iterative.Stats (incStatsDoT, sessionStatsDoT)
 
@@ -49,7 +50,9 @@ tlsServer :: VcServerConfig -> Env -> Synthesis
     -> (ToCacher -> IO ()) -> Socket -> IO [IO ()]
 tlsServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
     name <- socketName s <&> (++ "/tls")
-    let tlsserver = withLocationIOE name $ H2.runTLSWithSocket settings vc_credentials s "dot" go
+    let tlsserver = withLocationIOE name $
+            stoppable vc_stop $ \install ->
+                H2.runTLSWithSocket settings{H2.settingsInstallShutdownHandler = install} vc_credentials s "dot" go
     return [tlsserver]
   where
     maxSize = fromIntegral vc_query_max_size
@@ -70,9 +73,12 @@ tlsServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
         vsRunning <- newTVarIO True
         inpq <- newTBQueueIO 8
         (vcSess, toSender, fromX, _) <- initVcSession' (return $ checkInp inpq) retry
+        let idle = do
+                guard . Set.null =<< readTVar (vcPendings_ vcSess)
+                guard =<< isEmptyTBQueue inpq
 
         {- bowline アプリ側: 将来的に STM 通信経由で切り離す -}
-        _rsTid <- TStat.forkIO "bw.tls-recv-send" $
+        TAsync.withAsync "bw.tls-recv-send" (
             withVcTimer tmicro (atomically $ enableVcTimeout $ vcTimeout_ vcSess) ( \vcTimer -> do
                 let recv = getInp inpq
                 let onRecv bs = do
@@ -95,26 +101,48 @@ tlsServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
            )
            `finally`
            atomically (writeTVar vsRunning False)
-
-        reader backend (readTVar vsRunning) inpq
+          ) $ \_ ->
+            reader backend (stopped vc_stop) idle (readTVar vsRunning) inpq
         logLn env Log.DEBUG $ "tls-srv: close: " ++ show peersa
 
-reader :: H2.IOBackend -> STM VsRunning -> TBQueue ByteString -> IO ()
-reader backend vsRunning inpq = loop
+-- | Stopping the server ends the session as the peer's EOF does, once the
+--   queries already received are answered.
+reader :: H2.IOBackend -> STM () -> STM () -> STM VsRunning -> TBQueue ByteString -> IO ()
+reader backend stop idle vsRunning inpq = loop False
   where
-    loop = do
+    -- The session's end gives the receive up too.
+    notRunning = guard . not =<< vsRunning
+    loop draining = do
         let proceed = do
-                pkt <- H2.recv backend
+                r <- recv $
+                    (False <$ notRunning) <|> (True <$ if draining then idle else stop)
+                case r of
+                    Left False -> return ()
+                    Left True
+                        | draining -> put =<< recv =<< grace
+                        | otherwise -> loop True
+                    Right bs -> put $ Right bs
+            put r = do
+                let pkt = either (const mempty) id r
                 atomically $ writeTBQueue inpq pkt
                 if pkt /= mempty
-                    then loop
+                    then loop draining
                     else atomically (guard . not =<< vsRunning)  -- wait session on EOF
         --
         next <- atomically $
-                (guard . not =<< vsRunning)          $> return ()  -- breaks, not running
+                notRunning                           $> return ()  -- breaks, not running
                 <|>
                 (guard . not =<< isFullTBQueue inpq) $> proceed    -- proceed only not full
         next
+    -- A receive which fails ends the session as EOF does.
+    recv g = H2.recvWith backend g `catch` asEOF
+    asEOF :: SomeException -> IO (Either a ByteString)
+    asEOF e = case fromException e of
+        Just (SomeAsyncException _) -> throwIO e
+        Nothing -> return $ Right mempty
+    grace = do
+        expired <- registerDelay 1000
+        return $ readTVar expired >>= guard
 
 checkInp :: TBQueue ByteString -> STM ()
 checkInp inpq = peekTBQueue inpq $> ()
