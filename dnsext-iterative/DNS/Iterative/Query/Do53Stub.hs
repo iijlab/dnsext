@@ -97,6 +97,7 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
 -- | one-shot UDP resolver
 --   - ignoring rinfoUDPRetry
 --   - no fallback for NoEDNS case
+--   - raise on mismatch responses
 udpResolver1 :: OneshotResolver
 udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = do
     logNoShort qtag
@@ -150,7 +151,7 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                             }
                 mismatch e = do
                     ractionLog Log.DEBUG Nothing $ errLogs "casesResp error" e $ show msg
-                    recvAnswer ident recv tx
+                    E.throwIO e
 
     open = do
         let host = show rinfoIP
