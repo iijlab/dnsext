@@ -8,6 +8,7 @@ module Main where
 -- GHC
 import Control.Concurrent (killThread, threadDelay)
 import Control.Concurrent.Async (mapConcurrently_, race_)
+import Control.Concurrent.STM (retry)
 import Control.Exception (bracket_, finally)
 import Control.Monad
 import Data.ByteString.Builder
@@ -144,7 +145,7 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
     -- actions list for threads
     cacherStats <- Server.getWorkerStats cnf_cachers
     workerStats <- Server.getWorkerStats cnf_workers
-    (cachers, workers, toCacher) <- Server.mkPipeline env cacherStats workerStats
+    (cachers, workers, toCacher) <- Server.mkPipeline env cacherStats workerStats retry
     servers <- sequence [(n,sks,) <$> mkserv env toCacher sks | (n, mkserv, sks) <- all_addrs, not (null sks)]
     mng <- getControl env cacherStats workerStats mng0{reopenLog = reopenLog0}
     let srvInfo1 name sas = unwords $ (name ++ ":") : map show sas

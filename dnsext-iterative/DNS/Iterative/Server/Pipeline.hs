@@ -100,20 +100,30 @@ mkPipeline
     :: Env
     -> [WorkerStatOP]
     -> [WorkerStatOP]
+    -> STM ()
+    -- ^ Succeeding once the cachers and workers are to end, dropping the queued queries.
     -> IO ([IO ()], [IO ()], ToCacher -> IO ())
     -- ^ (worker actions, cacher actions, input to cacher)
-mkPipeline env cacherStats workerStats = do
+mkPipeline env cacherStats workerStats stop = do
     {- limit waiting area on server to constant size -}
     let queueBound = 64
     qr <- newTBQueueIO queueBound
     let toCacher = atomically . writeTBQueue qr
-        fromReceiver = atomically $ readTBQueue qr
+        fromReceiver = takeOrDrop qr
     qw <- newTBQueueIO queueBound
-    let toWorker = atomically . writeTBQueue qw
-        fromCacher = atomically $ readTBQueue qw
+    let toWorker x = do
+            queued <- atomically $ (False <$ stop) `orElse` (True <$ writeTBQueue qw x)
+            unless queued $ vpDelete $ inputPendingOp x
+        fromCacher = takeOrDrop qw
     let cachers = [cacherLogic env cstat fromReceiver toWorker | cstat <- cacherStats]
     let workers = [workerLogic env wstat fromCacher | wstat <- workerStats]
     return (cachers, workers, toCacher)
+  where
+    takeOrDrop q = do
+        r <- atomically $ (Left <$> (stop >> flushTBQueue q)) `orElse` (Right <$> readTBQueue q)
+        case r of
+            Left xs -> Nothing <$ mapM_ (vpDelete . inputPendingOp) xs
+            Right x -> return $ Just x
 
 ----------------------------------------------------------------
 
@@ -152,9 +162,11 @@ logQuery env name (Question qn typ cls) flags eh = do
 
 ----------------------------------------------------------------
 
-cacherLogic :: Env -> WorkerStatOP -> IO FromReceiver -> (ToWorker -> IO ()) -> IO ()
-cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
-    inpBS@Input{..} <- blockingRequest wstat fromReceiver
+cacherLogic :: Env -> WorkerStatOP -> IO (Maybe FromReceiver) -> (ToWorker -> IO ()) -> IO ()
+cacherLogic env wstat fromReceiver toWorker = handledLoopWhile env "cacher" $
+    blockingRequest wstat fromReceiver >>= maybe (pure False) (\inp -> True <$ cacher inp)
+  where
+  cacher inpBS@Input{..} = do
     flip E.onException (vpDelete inputPendingOp) $ case DNS.decode inputQuery of
         Left e -> do
             logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
@@ -190,10 +202,11 @@ cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
 
 ----------------------------------------------------------------
 
-workerLogic :: Env -> WorkerStatOP -> IO FromCacher -> IO ()
-workerLogic env wstat fromCacher = handledLoop env "worker" $ do
-    inp@Input{inputQuery = queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh},..}
-        <- blockingRequest wstat fromCacher
+workerLogic :: Env -> WorkerStatOP -> IO (Maybe FromCacher) -> IO ()
+workerLogic env wstat fromCacher = handledLoopWhile env "worker" $
+    blockingRequest wstat fromCacher >>= maybe (pure False) (\inp -> True <$ worker inp)
+  where
+  worker inp@Input{inputQuery = queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh},..} = do
     flip E.onException (vpDelete inputPendingOp) $ do
         let blockingEnqueue_ tag = blockingEnqueue wstat $ "worker: " ++ tag
         logQuery env "worker" qq qflags qeh
@@ -749,6 +762,20 @@ mkConnector' = do
 ----------------------------------------------------------------
 
 {- FOURMOLU_DISABLE -}
+handledLoopWhile :: Env -> String -> IO Bool -> IO ()
+handledLoopWhile env tag body = loop
+  where
+    loop = do
+        continue <- handle (\e -> loggingExp env Log.DEBUG tag e >> takeEx e) body
+        when continue loop
+    -- SomeException: asynchronous exceptions are re-thrown
+    takeEx :: SomeException -> IO Bool
+    takeEx e
+        | Just (SomeAsyncException _) <- E.fromException e  = throwIO e
+        | otherwise                                         = pure True
+{- FOURMOLU_ENABLE -}
+
+{- FOURMOLU_DISABLE -}
 handledLoop :: Env -> String -> IO () -> IO ()
 handledLoop env tag body = forever $ handle (\e -> loggingExp env Log.DEBUG tag e >> takeEx e) body
   where
@@ -760,7 +787,10 @@ handledLoop env tag body = forever $ handle (\e -> loggingExp env Log.DEBUG tag 
 {- FOURMOLU_ENABLE -}
 
 warnOnError :: Env -> String -> SomeException -> IO ()
-warnOnError env tag e = loggingExp env Log.WARN tag e
+warnOnError env tag e
+    -- Being stopped is no error.
+    | Just (SomeAsyncException _) <- E.fromException e = loggingExp env Log.DEBUG tag e
+    | otherwise = loggingExp env Log.WARN tag e
 
 loggingExp :: Env -> Log.Level -> String -> SomeException -> IO ()
 loggingExp env lv tag (SomeException e) = logLn env lv (tag ++ ": exception: " ++ show e)

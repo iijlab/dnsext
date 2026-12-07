@@ -126,7 +126,7 @@ sessionSpec = describe "session - run VC" $ do
         env <- newEmptyEnv
         cstats <- getWorkerStats 1
         wstats <- getWorkerStats 1
-        (workers, cachers, toCacher) <- mkPipeline env cstats wstats
+        (workers, cachers, toCacher) <- mkPipeline env cstats wstats retry
         recv <- getRecv [encode defaultQuery]
         let myaddr = SockAddrInet 53 0x0100007f
         withVc (pure $ pure ()) 100_000 $ \(vcSess, toSender, fromX) timer -> do
