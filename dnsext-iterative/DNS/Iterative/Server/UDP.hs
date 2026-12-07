@@ -10,6 +10,7 @@ where
 
 -- GHC packages
 import Control.Concurrent.STM
+import Control.Exception (finally)
 import Control.Monad (void, when)
 
 -- dnsext-utils
@@ -55,7 +56,9 @@ udpServer UdpServerConfig{..} env synth foldCached foldIterative toCacher s = do
     {- limit waiting area on server to constant size -}
     let queueBound = 64
     qs <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue qs
+    senderDone <- newTVarIO False
+    -- Once the sender has ended, a response is dropped.
+    let toSender x = atomically $ writeTBQueue qs x `orElse` (readTVar senderDone >>= check)
         fromX = atomically $ readTBQueue qs
         recv = do
             (peersa, bs, cmsgs, _) <- NSB.recvMsg s 2048 2048 0
@@ -65,7 +68,7 @@ udpServer UdpServerConfig{..} env synth foldCached foldIterative toCacher s = do
             void $ NSB.sendMsg s peersa [bs] cmsgs 0
         send _ _ = return ()
         receiver = receiverLogic env mysa recv toCacher toSender UDP synth foldCached foldIterative
-        sender = senderLogic env send fromX
+        sender = senderLogic env send fromX `finally` atomically (writeTVar senderDone True)
     return [TAsync.concurrently_ "bw.udp-send" sender "bw.udp-recv" receiver]
 
 setPktInfo :: Socket -> IO ()

@@ -26,7 +26,6 @@ module DNS.Iterative.Server.Pipeline (
     delVcPending,
     showVcPendings,
     nullVcPendings,
-    dequeueVcPendings,
     checkReceived,
     controlledRecvVC,
     receiverVC,
@@ -516,7 +515,8 @@ senderVC
     -> (BS -> Peer -> IO ())
     -> IO FromX
     -> IO VcFinished
-senderVC name env vcs send fromX = loop `E.catch` onError
+senderVC name env vcs send fromX =
+    (loop `E.catch` onError) `E.finally` atomically (writeTVar (vcSenderDone_ vcs) True)
   where
     -- logging async exception intentionally, for not expected `cancel`
     -- SomeException: asynchronous exceptions are re-thrown
@@ -578,6 +578,8 @@ data VcSession =
     --   WITHOUT IO.
     , vcAllowInput_     :: STM VcAllowInput
     , vcWaitRead_       :: IO (STM VcWaitRead)
+    , vcSenderDone_     :: TVar Bool
+    -- ^ The sender has ended: responses for this session are dropped.
     }
 {- FOURMOLU_ENABLE -}
 
@@ -623,7 +625,9 @@ initVcSession' getWaitIn = do
     vcPendings  <- newTVarIO Set.empty
     let queueBound = 8 {- limit waiting area per session to constant size -}
     senderQ     <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue senderQ
+    senderDone  <- newTVarIO False
+    let toSender x = atomically $
+            writeTBQueue senderQ x `orElse` (readTVar senderDone >>= check)
         fromX = atomically $ readTBQueue senderQ
         inputThreshold = succ queueBound `quot` 2
         {- allow room for cacher loops and worker loops to write -}
@@ -636,6 +640,7 @@ initVcSession' getWaitIn = do
             , vcRespAvail_      = not <$> isEmptyTBQueue senderQ
             , vcAllowInput_     = allowInput
             , vcWaitRead_       = getWaitIn
+            , vcSenderDone_     = senderDone
             }
     pure (result, toSender, fromX, senderQ)
 {- FOURMOLU_ENABLE -}
@@ -660,16 +665,6 @@ nullVcPendings pendings = Set.null <$> atomically (readTVar pendings)
 
 resetVcTimer :: VcTimer -> IO ()
 resetVcTimer VcTimer{..} = updateTimeout vtManager_ vtKey_ vtMicrosec_
-
-dequeueVcPendings :: TVar VcPendings -> TBQueue ToSender -> IO ()
-dequeueVcPendings pendings senderQ = loop
-  where
-    loop = do
-        nn <- not . Set.null <$> atomically (readTVar pendings)
-        when nn $ do
-            Output _ VcPendingOp{..} _ <- atomically (readTBQueue senderQ)
-            vpDelete
-            when nn loop
 
 waitVcInput :: VcSession -> IO Bool
 waitVcInput VcSession{..} = do
@@ -736,15 +731,19 @@ mkConnector = do
     (a, b, c, d, _, _) <- mkConnector'
     pure (a, b, c, d)
 
-mkConnector' :: IO (ToSender -> IO (), IO FromX, STM VcRespAvail, STM VcAllowInput, TBQueue ToSender, TVar VcPendings)
+-- | 'mkConnector' for DoH, with the session's pendings and the flag of its
+--   sender's end, after which responses are dropped.
+mkConnector' :: IO (ToSender -> IO (), IO FromX, STM VcRespAvail, STM VcAllowInput, TVar Bool, TVar VcPendings)
 mkConnector' = do
     let queueBound = 8 {- limit waiting area per session to constant size -}
         inputThreshold = succ queueBound `quot` 2
     qs <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue qs
+    senderDone <- newTVarIO False
+    let toSender x = atomically $
+            writeTBQueue qs x `orElse` (readTVar senderDone >>= check)
         fromX = atomically $ readTBQueue qs
     vcPendings <- newTVarIO Set.empty
-    return (toSender, fromX, not <$> isEmptyTBQueue qs, (<= inputThreshold) <$> lengthTBQueue qs, qs, vcPendings)
+    return (toSender, fromX, not <$> isEmptyTBQueue qs, (<= inputThreshold) <$> lengthTBQueue qs, senderDone, vcPendings)
 
 ----------------------------------------------------------------
 
