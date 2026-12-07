@@ -10,9 +10,11 @@ module DNS.Iterative.Server.HTTP2 (
 ) where
 
 -- GHC packages
-import Control.Concurrent.STM (atomically, writeTVar)
-import Control.Exception (bracket, finally)
-import Control.Monad (forever)
+import Control.Applicative ((<|>))
+import Control.Concurrent.STM (atomically, check, newTVarIO, readTVar, writeTVar)
+import Control.Exception (SomeAsyncException (..), SomeException, bracket, catch, finally, fromException, throwIO)
+import Control.Monad (when)
+import qualified Data.IntSet as Set
 import Data.ByteString.Builder (byteString)
 import qualified Data.ByteString.Char8 as C8
 import Data.Functor
@@ -33,6 +35,7 @@ import qualified Network.QUIC as QUIC
 -- this package
 import DNS.Iterative.Internal (DNSQuery, FoldResponse, Env (..))
 import DNS.Iterative.Server.Pipeline
+import DNS.Iterative.Server.Stop
 import DNS.Iterative.Server.Types
 import DNS.Iterative.Stats (incStatsDoH2, incStatsDoH2C, sessionStatsDoH2, sessionStatsDoH2C)
 
@@ -48,8 +51,10 @@ http2Server :: VcServerConfig -> Env -> Synthesis
     -> (ToCacher -> IO ()) -> Socket -> IO [IO ()]
 http2Server VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
     name <- socketName s <&> (++ "/h2")
-    let http2server = withLocationIOE name $ H2TLS.runIO settings vc_credentials s
-                      $ doHTTP "h2" sbracket incQuery env toCacher H2 synth foldCached foldIterative
+    let http2server = withLocationIOE name $
+            stoppable vc_stop $ \install ->
+                H2TLS.runIO settings{H2TLS.settingsInstallShutdownHandler = install} vc_credentials s
+                    $ doHTTP "h2" sbracket incQuery env toCacher H2 synth foldCached foldIterative
     return [http2server]
   where
     sbracket = sessionStatsDoH2 (stats_ env)
@@ -75,8 +80,10 @@ http2cServer :: VcServerConfig -> Env -> Synthesis
     -> (ToCacher -> IO ()) -> Socket -> IO [IO ()]
 http2cServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
     name <- socketName s <&> (++ "/h2c")
-    let http2server = withLocationIOE name $ H2TLS.runIOH2C settings s
-                      $ doHTTP "h2c" sbracket incQuery env toCacher H2C synth foldCached foldIterative
+    let http2server = withLocationIOE name $
+            stoppable vc_stop $ \install ->
+                H2TLS.runIOH2C settings{H2TLS.settingsInstallShutdownHandler = install} s
+                    $ doHTTP "h2c" sbracket incQuery env toCacher H2C synth foldCached foldIterative
     return [http2server]
   where
     sbracket = sessionStatsDoH2C (stats_ env)
@@ -116,7 +123,8 @@ doHTTP
     -> ServerIO a
     -> IO (IO ())
 doHTTP name sbracket incQuery env toCacher dox synth foldCached foldIterative ServerIO{..} = do
-    (toSender, fromX, _, _, senderDone, pendings) <- mkConnector'
+    (toSender, fromX, avail, _, senderDone, pendings) <- mkConnector'
+    recvDone <- newTVarIO False
     let hrecv = exceptionCase $ \es -> logLn env Log.DEMO (name ++ "-recv: " ++ es)
         rloop i = do
             (sprstrm, req) <- sioReadRequest
@@ -131,20 +139,30 @@ doHTTP name sbracket incQuery env toCacher dox synth foldCached foldIterative Se
                     incQuery sioPeerSockAddr
                     toCacher inp
             rloop (i + 1)
-        receiver = hrecv $ rloop 1
+        -- The connection's end is the end of receiving, not an error.
+        receiver = (hrecv (rloop 1) `catch` syncEnd) `finally` atomically (writeTVar recvDone True)
+        syncEnd :: SomeException -> IO ()
+        syncEnd e = case fromException e of
+            Just (SomeAsyncException _) -> throwIO e
+            Nothing -> return ()
         --
         hsend body = exceptionCase logSend body `finally` atomically (writeTVar senderDone True)
         logSend es = do
             p <- showVcPendings pendings
             logLn env Log.DEMO (name ++ "-send: " ++ es ++ ": " ++ p)
         sfinalize (Output _ VcPendingOp{..} _) = vpDelete
-        sloop =
-            forever $
+        -- Queries received before the end of receiving are answered.
+        sloop = do
+            more <- atomically $
+                (True <$ (avail >>= check))
+                    <|> (False <$ (readTVar recvDone >>= check >> readTVar pendings >>= check . Set.null))
+            when more $ do
                 bracket fromX sfinalize $ \(Output bs' _ peerInfo) -> do
                     let ~(PeerInfoStream _ sprstrm) = peerInfo
                         header = mkHeader bs'
                         response = H2.responseBuilder HT.ok200 header $ byteString bs'
                     sioWriteResponse (fromSuperStream sprstrm) response
+                sloop
         sender = hsend sloop
         run = sbracket $ TAsync.concurrently_ ("bw." ++ name ++ "-send") sender ("bw." ++ name ++ "-recv") receiver
     return (run >> sioDone)
