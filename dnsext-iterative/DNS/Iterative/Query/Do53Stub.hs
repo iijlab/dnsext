@@ -30,12 +30,6 @@ import qualified Network.Socket.ByteString as NSB
 -- this package
 import DNS.Iterative.Imports
 
--- | Check response for a matching identifier and question.  If we ever do
--- pipelined TCP, we'll need to handle out of order responses.  See:
--- https://tools.ietf.org/html/rfc7766#section-7
-checkResp :: Question -> Identifier -> DNSMessage -> Bool
-checkResp q seqno = isNothing . checkRespM q seqno
-
 caseNoEDNS :: Reply -> QueryControls -> Maybe QueryControls
 caseNoEDNS rply qctl0
     | rc == FormatErr && eh == NoEDNS && qctl /= qctl0 = Just qctl
