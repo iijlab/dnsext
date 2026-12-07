@@ -82,7 +82,9 @@ tcpServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
             let onRecv bs = do
                     checkReceived vc_slowloris_size vcTimer bs
                     incStatsTCP53 peersa (stats_ env)
-            let send = getSendVC vcTimer $ \bs _ -> DNS.sendVC (DNS.sendTCP sock) bs
+            -- A send to a peer which stops reading gives up after the idle timeout.
+            let sendTCP bss = DNS.orGaveUp . Network.sendManyWith sock bss =<< TAsync.deadlineSTM tmicro
+                send = getSendVC vcTimer $ \bs _ -> DNS.sendVC sendTCP bs
                 receiver = receiverVCnonBlocking "tcp-recv" env maxSize vcSess peerInfo recv onRecv toCacher
                            $ mkInput mysa toSender TCP synth foldCached foldIterative
                 sender = senderVC "tcp-send" env vcSess send fromX

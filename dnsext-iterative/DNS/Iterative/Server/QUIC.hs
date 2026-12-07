@@ -55,14 +55,23 @@ quicServers VcServerConfig{..} synth env toCacher ss = do
             let recv = do
                     strm <- QUIC.acceptStream conn
                     let peerInfo = PeerInfoStream peersa $ StreamQUIC strm
-                    -- Without a designated thread, recvStream would block.
-                    bs <- DNS.recvVC maxSize $ QUIC.recvStream strm 2048
+                    -- PINGs keep the connection alive. So receiving on an
+                    -- unfinished stream gives up after the idle timeout.
+                    gaveUp <- TAsync.deadlineSTM tmicro
+                    let recvN = DNS.orGaveUp $ QUIC.recvStreamWith strm 2048 gaveUp
+                    bs <- DNS.recvVC maxSize recvN
                     checkReceived vc_slowloris_size vcTimer bs
                     incStatsDoQ peersa (stats_ env)
                     return (bs, peerInfo)
                 send = getSendVC vcTimer $ \bs peerInfo -> do
                     case peerInfo of
-                        PeerInfoStream _ (StreamQUIC strm) -> DNS.sendVC (QUIC.sendStreamMany strm) bs >> QUIC.closeStream strm
+                        PeerInfoStream _ (StreamQUIC strm) -> do
+                            -- Sending gives up after the idle timeout if the peer
+                            -- grants no flow-control credit.
+                            gaveUp <- TAsync.deadlineSTM tmicro
+                            let sendMany bss = DNS.orGaveUp $ QUIC.sendStreamManyWith strm bss gaveUp
+                            DNS.sendVC sendMany bs
+                            DNS.orGaveUp $ QUIC.closeStreamWith strm (QUIC.ApplicationProtocolError 0) gaveUp
                         _ -> return ()
                 -- FIXME
                 receiver = receiverVC "quic-recv" env vcSess recv toCacher
