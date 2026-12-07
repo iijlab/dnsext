@@ -46,6 +46,15 @@ caseNoEDNS rply qctl0
     eh = ednsHeader ans
     qctl = ednsEnabled FlagClear <> qctl0
 
+{- FOURMOLU_DISABLE -}
+-- | Check response for a matching identifier and question.
+casesResp :: Question -> Identifier -> DNSMessage -> (DNSError -> a) -> a -> a
+casesResp q seqno resp mismatch match
+    | identifier resp /= seqno  = mismatch SequenceNumberMismatch
+    | q /= question resp        = mismatch QuestionMismatch
+    | otherwise                 = match
+{- FOURMOLU_ENABLE -}
+
 fromIOException :: String -> E.IOException -> DNSError
 fromIOException tag ioe = NetworkFailure (SomeException ioe) tag
 
