@@ -5,7 +5,7 @@ module DNS.Iterative.Query.Norec where
 
 -- GHC packages
 import Control.Concurrent (myThreadId)
-import Control.Exception (bracket_)
+import Control.Exception (bracket_, try)
 
 -- other packages
 
@@ -50,11 +50,27 @@ norec cxt wstat dnssecOK aservers name typ =
     debugDelay   = return ()
 {- FOURMOLU_ENABLE -}
 
+-- $setup
+-- >>> :seti -XOverloadedStrings
+-- >>> import Network.Socket
+-- >>> import DNS.Iterative.Query.Env (newEmptyEnv)
+
 {- FOURMOLU_DISABLE -}
-{- Get the answer DNSMessage from the authoritative server.
+{- | Get the answer DNSMessage from the authoritative server.
    Note about flags in request to an authoritative server.
   * RD (Recursion Desired) must be 0 for request to authoritative server
-  * EDNS must be enable for DNSSEC OK request -}
+  * EDNS must be enable for DNSSEC OK request
+
+  A failure is returned as a value, even with a single server:
+
+  >>> s <- socket AF_INET Datagram defaultProtocol
+  >>> bind s $ SockAddrInet 0 $ tupleToHostAddress (127, 0, 0, 1)
+  >>> port <- socketPort s
+  >>> env <- newEmptyEnv
+  >>> either (Left . fst . unwrapDNSErrorInfo) (const $ Right ()) <$> norec_ 100000 env noopWorkerStat False (("127.0.0.1", port) :| []) "example.org." A
+  Left TimeoutExpired
+  >>> close s
+-}
 norec_
     :: Int -> Env -> WorkerStatOP -> Bool -> NonEmpty Address
     -> Domain -> TYPE -> IO (Either DNSError DNSMessage)
@@ -97,5 +113,7 @@ norec_ utimeout cxt wstat dnssecOK aservers name typ = do
             | dnssecOK = FlagSet
             | otherwise = FlagClear
         qctl = DNS.rdFlag FlagClear <> DNS.doFlag doFlagSet
-    fmap DNS.replyDNSMessage <$> DNS.resolve renv q qctl
+    -- With one server, 'DNS.resolve' throws what 'udpTcpResolver1' throws;
+    -- it is returned as a value, as with several servers.
+    either Left (fmap DNS.replyDNSMessage) <$> try (DNS.resolve renv q qctl)
 {- FOURMOLU_ENABLE -}
