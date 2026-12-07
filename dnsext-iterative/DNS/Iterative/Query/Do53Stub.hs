@@ -49,6 +49,18 @@ casesResp q seqno resp mismatch match
     | otherwise                 = match
 {- FOURMOLU_ENABLE -}
 
+{- FOURMOLU_DISABLE -}
+casesNoEDNS :: Reply -> QueryControls -> (QueryControls -> a) -> a -> a
+casesNoEDNS rply qctl0 noEDNS edns
+    | rc == FormatErr && eh == NoEDNS && qctl /= qctl0  = noEDNS qctl
+    | otherwise                                         = edns
+  where
+    ans = replyDNSMessage rply
+    rc = rcode ans
+    eh = ednsHeader ans
+    qctl = ednsEnabled FlagClear <> qctl0
+{- FOURMOLU_ENABLE -}
+
 fromIOException :: String -> E.IOException -> DNSError
 fromIOException tag ioe = NetworkFailure (SomeException ioe) tag
 
