@@ -4,6 +4,7 @@
 module UDPSpec (spec) where
 
 import Control.Concurrent
+import Control.Concurrent.STM
 import qualified Control.Exception as E
 import Control.Monad
 import qualified Network.Socket.ByteString as NSB
@@ -40,4 +41,5 @@ spec = describe "a UDP server" $ do
     conf =
         UdpServerConfig
             { udp_interface_automatic = False
+            , udp_stop = retry
             }

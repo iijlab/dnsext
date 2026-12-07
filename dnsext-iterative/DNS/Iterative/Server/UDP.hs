@@ -12,6 +12,8 @@ where
 import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (void, when)
+import Data.IORef
+import qualified Data.IntSet as Set
 
 -- dnsext-utils
 import qualified DNS.ThreadAsync as TAsync
@@ -33,8 +35,10 @@ import DNS.Iterative.Stats (incStatsUDP53)
 
 ----------------------------------------------------------------
 
-newtype UdpServerConfig = UdpServerConfig
+data UdpServerConfig = UdpServerConfig
     { udp_interface_automatic :: Bool
+    , udp_stop :: STM ()
+    -- ^ Succeeding once the server is told to stop.
     }
 
 ----------------------------------------------------------------
@@ -56,20 +60,31 @@ udpServer UdpServerConfig{..} env synth foldCached foldIterative toCacher s = do
     {- limit waiting area on server to constant size -}
     let queueBound = 64
     qs <- newTBQueueIO queueBound
+    -- Queries received before the stop are answered.
+    pendings <- newTVarIO Set.empty
+    counter <- newIORef 0
+    recvDone <- newTVarIO False
     senderDone <- newTVarIO False
-    -- Once the sender has ended, a response is dropped.
-    let toSender x = atomically $ writeTBQueue qs x `orElse` (readTVar senderDone >>= check)
-        fromX = atomically $ readTBQueue qs
-        recv = do
-            (peersa, bs, cmsgs, _) <- NSB.recvMsg s 2048 2048 0
+    let newPending = do
+            i <- atomicModifyIORef' counter $ \n -> (n + 1, n)
+            pendingOp pendings i $ \add pop -> pop <$ add
+        answered = readTVar pendings >>= check . Set.null
+        -- Once the sender has ended, a response is dropped.
+        toSender x = atomically $ writeTBQueue qs x `orElse` (readTVar senderDone >>= check)
+        -- The sender ends after the receiver, once no query is pending.
+        fromX = atomically $ (Just <$> readTBQueue qs) `orElse` (Nothing <$ (readTVar recvDone >>= check >> answered))
+        -- Stopping ends the receiving.
+        recv = either (const $ return Nothing) received =<< NSB.recvMsgWith s 2048 2048 0 udp_stop
+        received (peersa, bs, cmsgs, _) = do
             incStatsUDP53 peersa (stats_ env)
-            return (bs, PeerInfoUDP peersa cmsgs)
+            return $ Just (bs, PeerInfoUDP peersa cmsgs)
         send bs (PeerInfoUDP peersa cmsgs) =
             void $ NSB.sendMsg s peersa [bs] cmsgs 0
         send _ _ = return ()
-        receiver = receiverLogic env mysa recv toCacher toSender UDP synth foldCached foldIterative
+        receiver = receiverLogic env mysa recv newPending toCacher toSender UDP synth foldCached foldIterative
         sender = senderLogic env send fromX `finally` atomically (writeTVar senderDone True)
-    return [TAsync.concurrently_ "bw.udp-send" sender "bw.udp-recv" receiver]
+        receiver' = receiver `finally` atomically (writeTVar recvDone True)
+    return [TAsync.concurrently_ "bw.udp-send" sender "bw.udp-recv" receiver']
 
 setPktInfo :: Socket -> IO ()
 setPktInfo s = do
