@@ -4,6 +4,7 @@ module DNS.Iterative.Server.Stop (
     newStopper,
     stopped,
     stopAll,
+    stoppable,
 ) where
 
 -- GHC packages
@@ -27,3 +28,8 @@ stopAll (Stopper var acts) = modifyMVar_ acts $ \m -> do
     atomically $ writeTVar var True
     sequence_ $ concat m
     return Nothing
+
+-- | Running a server which 'stopAll' stops, through its shutdown handler.
+stoppable :: Stopper -> ((IO () -> IO ()) -> IO a) -> IO a
+stoppable (Stopper _ acts) server = server $ \act ->
+    modifyMVar_ acts $ maybe (Nothing <$ act) (return . Just . (act :))

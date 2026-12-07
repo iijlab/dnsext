@@ -583,6 +583,9 @@ data VcSession =
     , vcTimeout_        :: TVar VcTimeout
     -- ^ TimerManager tells timed-out. This is another RX event
     --   but defined independently on EOF to make recording event simpler.
+    , vcStopping_       :: STM ()
+    -- ^ The server is stopping: the queries already received are read and
+    --   answered, and then the session ends as on its idle timeout.
     , vcPendings_       :: TVar VcPendings
     -- ^ A set of jobs. A job is that a request is received but
     --   a response is not sent. This design can take the pipeline
@@ -626,16 +629,19 @@ withVcTimer micro actionTO = bracket (initVcTimer micro actionTO) finalizeVcTime
 
 initVcSession
     :: IO (STM VcWaitRead)
+    -> STM ()
+    -- ^ Succeeding once the server is stopping
     -> IO (VcSession, ToSender -> IO (), IO FromX)
-initVcSession getWaitIn = do
-    (a, b, c, _) <- initVcSession' getWaitIn
+initVcSession getWaitIn stopping = do
+    (a, b, c, _) <- initVcSession' getWaitIn stopping
     pure (a, b, c)
 
 {- FOURMOLU_DISABLE -}
 initVcSession'
     :: IO (STM VcWaitRead)
+    -> STM ()
     -> IO (VcSession, ToSender -> IO (), IO FromX, TBQueue ToSender)
-initVcSession' getWaitIn = do
+initVcSession' getWaitIn vcStopping = do
     vcEof       <- newTVarIO False
     vcTimeout   <- newTVarIO False
     vcPendings  <- newTVarIO Set.empty
@@ -652,6 +658,7 @@ initVcSession' getWaitIn = do
             VcSession
             { vcEof_            = vcEof
             , vcTimeout_        = vcTimeout
+            , vcStopping_       = vcStopping
             , vcPendings_       = vcPendings
             , vcRespAvail_      = not <$> isEmptyTBQueue senderQ
             , vcAllowInput_     = allowInput
@@ -685,12 +692,40 @@ resetVcTimer VcTimer{..} = updateTimeout vtManager_ vtKey_ vtMicrosec_
 waitVcInput :: VcSession -> IO Bool
 waitVcInput VcSession{..} = do
     waitIn <- vcWaitRead_
-    atomically $ do
+    -- Nothing: readable.  Just True: timed out.  Just False: stopping.
+    r <- atomically $ do
         timeout <- readTVar vcTimeout_
-        unless timeout $ do
-            retryUntil =<< vcAllowInput_
-            waitIn
-        return timeout
+        stopping <- (True <$ vcStopping_) <|> pure False
+        if timeout || stopping
+            then return $ Just timeout
+            else do
+                retryUntil =<< vcAllowInput_
+                waitIn
+                return Nothing
+    case r of
+        Nothing -> return False
+        Just True -> return True
+        Just False -> drain waitIn
+  where
+    -- Closing is all the peer is told, so what comes before it is read.
+    drain waitIn = do
+        r <- atomically $ do
+            timeout <- readTVar vcTimeout_
+            if timeout
+                then return $ Just True
+                else
+                    (Nothing <$ ((retryUntil =<< vcAllowInput_) >> waitIn))
+                        <|> (Just False <$ (retryUntil . Set.null =<< readTVar vcPendings_))
+        case r of
+            Nothing -> return False
+            Just True -> return True
+            Just False -> do
+                more <- readableSoon waitIn
+                unless more $ atomically $ enableVcTimeout vcTimeout_
+                return $ not more
+    readableSoon waitIn = do
+        grace <- registerDelay 1000
+        atomically $ (True <$ waitIn) <|> (False <$ (readTVar grace >>= check))
 
 {- FOURMOLU_DISABLE -}
 --   eof       timeout   pending     avail       sender-loop

@@ -69,7 +69,7 @@ tlsServer VcServerConfig{..} env synth foldCached foldIterative toCacher s = do
         logLn env Log.DEBUG $ "tls-srv: accept: " ++ show peersa
         vsRunning <- newTVarIO True
         inpq <- newTBQueueIO 8
-        (vcSess, toSender, fromX, _) <- initVcSession' (return $ checkInp inpq)
+        (vcSess, toSender, fromX, _) <- initVcSession' (return $ checkInp inpq) retry
 
         {- bowline アプリ側: 将来的に STM 通信経由で切り離す -}
         _rsTid <- TStat.forkIO "bw.tls-recv-send" $
