@@ -28,7 +28,7 @@ data Config = Config
     , cnf_udp_addrs :: [String]
     , cnf_udp_port  :: PortNumber
     , cnf_log       :: Bool
-    , cnf_log_file  :: Maybe FilePath
+    , cnf_log_file  :: FilePath
     , cnf_log_level :: Level
     , cnf_clove_dir :: FilePath
     , cnf_tsig_file  :: FilePath
@@ -46,7 +46,7 @@ defaultConfig =
         , cnf_udp_addrs = []
         , cnf_udp_port  = 53
         , cnf_log       = True
-        , cnf_log_file  = Nothing
+        , cnf_log_file  = "/dev/stdout"
         , cnf_log_level = WARNING
         , cnf_clove_dir = "/var/clove/"
         , cnf_tsig_file  = "tsig.conf"

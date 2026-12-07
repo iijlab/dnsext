@@ -148,8 +148,7 @@ die msg = do
 ----------------------------------------------------------------
 
 -- | Setting up logging as the configuration asks for it.  "log: no"
---   means no logging at all, and "log-file" means a file rather than
---   standard output; both used to be read and then ignored.
+--   means no logging at all, and "log-file" names the file to write to.
 --
 --   The body is also handed the action which reopens the log, for the
 --   signal handler to call.
@@ -157,8 +156,9 @@ withLogger :: Config -> (Env -> IO () -> IO a) -> IO a
 withLogger Config{..} body
     | not cnf_log = body Env{envPutLines = \_ _ _ -> return ()} (return ())
     | otherwise = case cnf_log_file of
-        Nothing -> withStdLogger name Stdout level toEnv
-        Just file -> withHandleLogger name (pure id) (open file) hClose level toEnv
+        -- Not opened: on Linux, opening it fails when it is a socket.
+        "/dev/stdout" -> withStdLogger name Stdout level toEnv
+        file -> withHandleLogger name (pure id) (open file) hClose level toEnv
   where
     name = "clove logger"
     level = cnf_log_level
