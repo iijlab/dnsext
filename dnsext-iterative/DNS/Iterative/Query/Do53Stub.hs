@@ -89,13 +89,7 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
     er1 <- udpResolver1 ri q qctl0
     case er1 of
         e1@(Left {})                  -> return e1
-        __@(Right rply1)  -> case caseNoEDNS rply1 qctl0 of
-            Nothing                   -> handleTC rply1 qctl0
-            Just qctl1            -> do
-                er2 <- udpResolver1 ri q qctl1
-                case er2 of
-                    e2@(Left {})      -> return e2
-                    __@(Right rply2)  -> handleTC rply2 qctl1
+        __@(Right rply1)              -> casesNoEDNS rply1 qctl0 noEDNS (handleTC rply1 qctl0)
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
@@ -104,7 +98,9 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
         | otherwise  = return $ Right rply
       where
         tc = trunCation $ flags $ replyDNSMessage rply
-
+    noEDNS qctl1 = do
+        er2 <- udpResolver1 ri q qctl1
+        either (return . Left) (`handleTC` qctl1) er2
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
