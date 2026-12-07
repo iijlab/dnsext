@@ -5,7 +5,7 @@
 module DNS.Iterative.Server.QUIC where
 
 -- GHC packages
-import Control.Concurrent.STM (atomically, check, isEmptyTQueue, readTVar, registerDelay, retry)
+import Control.Concurrent.STM (atomically, check, orElse, readTVar, registerDelay, retry)
 import qualified Control.Exception as E
 
 -- dnsext-utils
@@ -26,6 +26,7 @@ import Network.TLS (Credentials (..), SessionManager)
 import DNS.Iterative.Imports
 import DNS.Iterative.Internal (Env (..))
 import DNS.Iterative.Server.Pipeline
+import DNS.Iterative.Server.Stop
 import DNS.Iterative.Server.Types
 import DNS.Iterative.Server.UDP
 import DNS.Iterative.Stats (incStatsDoQ, sessionStatsDoQ)
@@ -36,7 +37,9 @@ quicServers :: VcServerConfig -> ServerActions
 quicServers VcServerConfig{..} synth env toCacher ss = do
     -- fixme: withLocationIOE naming
     when vc_interface_automatic $ mapM_ setPktInfo ss
-    let quicserver = withLocationIOE "QUIC" $ QUIC.runWithSockets ss sconf go
+    let quicserver = withLocationIOE "QUIC" $
+            stoppable vc_stop $ \install ->
+                QUIC.runWithSockets ss sconf{scInstallShutdownHandler = install} go
     return [quicserver]
   where
     (_synth, foldCached, foldIterative) = extendSynthesis synth
@@ -49,12 +52,16 @@ quicServers VcServerConfig{..} synth env toCacher ss = do
         info <- QUIC.getConnectionInfo conn
         let mysa = QUIC.localSockAddr info
             peersa = QUIC.remoteSockAddr info
-            waitInput = return $ do
-                isEmpty <- isEmptyTQueue $ QUIC.inputQ conn
-                retryUntil $ not isEmpty
+            waitInput = return $ QUIC.waitAcceptableSTM conn
         (vcSess, toSender, fromX) <- initVcSession waitInput retry
         withVcTimer tmicro (atomically $ enableVcTimeout $ vcTimeout_ vcSess) $ \vcTimer -> do
             let recv = do
+                    ended <- atomically $
+                        (True <$ QUIC.connectionEndedSTM conn)
+                            `orElse` (False <$ QUIC.waitAcceptableSTM conn)
+                    -- The connection's end is the session's EOF.
+                    if ended then return ("", PeerInfoVC peersa) else recvStream
+                recvStream = do
                     strm <- QUIC.acceptStream conn
                     let peerInfo = PeerInfoStream peersa $ StreamQUIC strm
                     -- A stream never finished gives up after the idle timeout,
@@ -92,4 +99,6 @@ getServerConfig creds sm alpn tmills env =
         , scSessionManager = sm
         , QUIC.scParameters = (QUIC.scParameters QUIC.defaultServerConfig){QUIC.maxIdleTimeout = fromIntegral tmills}
         , QUIC.scKeyLog = putSSLKeyLog_ env
+        , -- A stop closes the connections at once.
+          QUIC.scShutdownGrace = 0
         }
