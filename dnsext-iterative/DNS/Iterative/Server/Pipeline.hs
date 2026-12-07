@@ -38,6 +38,7 @@ module DNS.Iterative.Server.Pipeline (
     receiverLogic',
     logLn,
     retryUntil,
+    graceMicro,
     exceptionCase,
 ) where
 
@@ -59,6 +60,7 @@ import DNS.Types.Time
 
 -- dnsext-utils
 import qualified DNS.Log as Log
+import DNS.ThreadAsync (deadlineSTM)
 import DNS.TAP.Schema (HttpProtocol (..), SocketProtocol (DOH, DOQ, DOT))
 import qualified DNS.TAP.Schema as DNSTAP
 import DNS.Transport.Types
@@ -585,6 +587,9 @@ data VcSession =
     , vcTimeout_        :: TVar VcTimeout
     -- ^ TimerManager tells timed-out. This is another RX event
     --   but defined independently on EOF to make recording event simpler.
+    , vcStopping_       :: STM ()
+    -- ^ Succeeds when the server is stopping. The queries already received
+    --   are read and answered. Then the session ends like on an idle timeout.
     , vcPendings_       :: TVar VcPendings
     -- ^ A set of jobs. A job is that a request is received but
     --   a response is not sent. This design can take the pipeline
@@ -628,16 +633,19 @@ withVcTimer micro actionTO = bracket (initVcTimer micro actionTO) finalizeVcTime
 
 initVcSession
     :: IO (STM VcWaitRead)
+    -> STM ()
+    -- ^ Succeeds when the server is stopping.
     -> IO (VcSession, ToSender -> IO (), IO FromX)
-initVcSession getWaitIn = do
-    (a, b, c, _) <- initVcSession' getWaitIn
+initVcSession getWaitIn stopping = do
+    (a, b, c, _) <- initVcSession' getWaitIn stopping
     pure (a, b, c)
 
 {- FOURMOLU_DISABLE -}
 initVcSession'
     :: IO (STM VcWaitRead)
+    -> STM ()
     -> IO (VcSession, ToSender -> IO (), IO FromX, TBQueue ToSender)
-initVcSession' getWaitIn = do
+initVcSession' getWaitIn vcStopping = do
     vcEof       <- newTVarIO False
     vcTimeout   <- newTVarIO False
     vcPendings  <- newTVarIO Set.empty
@@ -654,6 +662,7 @@ initVcSession' getWaitIn = do
             VcSession
             { vcEof_            = vcEof
             , vcTimeout_        = vcTimeout
+            , vcStopping_       = vcStopping
             , vcPendings_       = vcPendings
             , vcRespAvail_      = not <$> isEmptyTBQueue senderQ
             , vcAllowInput_     = allowInput
@@ -684,15 +693,35 @@ nullVcPendings pendings = Set.null <$> atomically (readTVar pendings)
 resetVcTimer :: VcTimer -> IO ()
 resetVcTimer VcTimer{..} = updateTimeout vtManager_ vtKey_ vtMicrosec_
 
+-- | What ends a wait in 'waitVcInput'.
+data Wake = Readable | TimedOut | Stopping | Answered
+
 waitVcInput :: VcSession -> IO Bool
 waitVcInput VcSession{..} = do
     waitIn <- vcWaitRead_
-    atomically $ do
-        timeout <- readTVar vcTimeout_
-        unless timeout $ do
-            retryUntil =<< vcAllowInput_
-            waitIn
-        return timeout
+    let readable = Readable <$ ((retryUntil =<< vcAllowInput_) >> waitIn)
+        timedOut = TimedOut <$ (readTVar vcTimeout_ >>= check)
+        stopping = Stopping <$ vcStopping_
+        -- The peer gets no stop notice other than the close.
+        -- So the queries it has already sent are read first.
+        answered = Answered <$ (retryUntil . Set.null =<< readTVar vcPendings_)
+        wake Readable = return False
+        wake TimedOut = return True
+        wake Stopping = atomically (timedOut <|> readable <|> answered) >>= wake
+        wake Answered = do
+            more <- readableSoon waitIn
+            unless more $ atomically $ enableVcTimeout vcTimeout_
+            return $ not more
+    atomically (timedOut <|> stopping <|> readable) >>= wake
+  where
+    readableSoon waitIn = do
+        grace <- deadlineSTM graceMicro
+        atomically $ (True <$ waitIn) <|> (False <$ grace)
+
+-- | How long a stopping server waits for input which is about to arrive,
+--   in microseconds.
+graceMicro :: Int
+graceMicro = 1000
 
 {- FOURMOLU_DISABLE -}
 --   eof       timeout   pending     avail       sender-loop
