@@ -155,7 +155,7 @@ logQuery env name (Question qn typ cls) flags eh = do
 cacherLogic :: Env -> WorkerStatOP -> IO FromReceiver -> (ToWorker -> IO ()) -> IO ()
 cacherLogic env wstat fromReceiver toWorker = handledLoop env "cacher" $ do
     inpBS@Input{..} <- blockingRequest wstat fromReceiver
-    case DNS.decode inputQuery of
+    flip E.onException (vpDelete inputPendingOp) $ case DNS.decode inputQuery of
         Left e -> do
             logLn env Log.WARN $ "cacher.decode-error: " ++ inputAddr inpBS ++ " : " ++ show e
             logicDenied env inpBS
@@ -194,20 +194,21 @@ workerLogic :: Env -> WorkerStatOP -> IO FromCacher -> IO ()
 workerLogic env wstat fromCacher = handledLoop env "worker" $ do
     inp@Input{inputQuery = queryMsg@DNSMessage{question = qq, flags = qflags, ednsHeader = qeh},..}
         <- blockingRequest wstat fromCacher
-    let blockingEnqueue_ tag = blockingEnqueue wstat $ "worker: " ++ tag
-    logQuery env "worker" qq qflags qeh
-    contextSetQuery wstat inputDoX qq
-    ex <- inputFoldIterative Left (curry Right) env wstat queryMsg
-    duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
-    updateHistogram_ env duration (stats_ env)
-    case ex of
-        Right (vr, replyMsg) -> do
-            bs <- evaluateEncoded env inp qeh replyMsg
-            mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
-            blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
-            blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
-        Left _e -> logicDenied env inp
-    contextClear wstat
+    flip E.onException (vpDelete inputPendingOp) $ do
+        let blockingEnqueue_ tag = blockingEnqueue wstat $ "worker: " ++ tag
+        logQuery env "worker" qq qflags qeh
+        contextSetQuery wstat inputDoX qq
+        ex <- inputFoldIterative Left (curry Right) env wstat queryMsg
+        duration <- diffUsec <$> currentTimeUsec_ env <*> pure inputRecvTime
+        updateHistogram_ env duration (stats_ env)
+        case ex of
+            Right (vr, replyMsg) -> do
+                bs <- evaluateEncoded env inp qeh replyMsg
+                mapM_ (incStats $ stats_ env) [statsIxOfVR vr, CacheMiss, QueriesAll]
+                blockingEnqueue_ "dnstap" $ record env inp replyMsg bs
+                blockingResponse wstat $ inputToSender $ Output bs inputPendingOp inputPeerInfo
+            Left _e -> logicDenied env inp
+        contextClear wstat
 
 ----------------------------------------------------------------
 
