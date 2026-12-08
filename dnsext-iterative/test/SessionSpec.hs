@@ -9,6 +9,7 @@ import Test.Hspec
 --
 import Control.Concurrent
 import Control.Concurrent.STM
+import qualified Control.Exception as E
 import Control.Monad
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as B8
@@ -22,8 +23,11 @@ import Text.Read (readMaybe)
 
 --
 import qualified DNS.ThreadAsync as TAsync
+import DNS.Types (defaultQuery)
+import DNS.Types.Encode (encode)
 
 --
+import DNS.Iterative.Internal (FoldResponse)
 import DNS.Iterative.Server
 
 spec :: Spec
@@ -106,6 +110,31 @@ sessionSpec = describe "session - run VC" $ do
     it "wait slow" $ do
         m <- timeout 3_000_000 $ vcSession (pure $ pure ()) 50_000 ["100"]
         m `shouldBe` Just ((VfEof, VfEof), True)
+    it "cacher throws" $ do
+        let (_, _, foldIterative) = extendSynthesis SynthNone
+        m <- timeout 3_000_000 $ pipelineSession $ \a t -> mkInput a t UDP SynthNone (const throwing) foldIterative
+        m `shouldBe` Just VfEof
+    it "worker throws" $ do
+        let (_, foldCached, _) = extendSynthesis SynthNone
+        m <- timeout 3_000_000 $ pipelineSession $ \a t -> mkInput a t UDP SynthNone foldCached throwing
+        m `shouldBe` Just VfEof
+  where
+    throwing :: FoldResponse IO a
+    throwing _ _ _ _ _ = E.throwIO $ userError "throwing"
+    -- A session over the pipeline, receiving one query and then EOF
+    pipelineSession mkInput' = do
+        env <- newEmptyEnv
+        cstats <- getWorkerStats 1
+        wstats <- getWorkerStats 1
+        (workers, cachers, toCacher) <- mkPipeline env cstats wstats
+        recv <- getRecv [encode defaultQuery]
+        let myaddr = SockAddrInet 53 0x0100007f
+        withVc (pure $ pure ()) 100_000 $ \(vcSess, toSender, fromX) timer -> do
+            let send = getSendVC timer $ \_ _ -> pure ()
+                receiver = receiverVC "test-recv" env vcSess recv toCacher (mkInput' myaddr toSender)
+                sender = senderVC "test-send" env vcSess send fromX
+            TAsync.withAsyncs (zip (repeat "test-pipeline") (workers ++ cachers)) $ \_ ->
+                fst <$> TAsync.concurrently "test-send" sender "test-recv" receiver
 
 vcSession :: IO (STM ()) -> Int -> [ByteString] -> IO ((VcFinished, VcFinished), Bool)
 vcSession waitRead tmicro ws = do
