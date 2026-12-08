@@ -20,7 +20,6 @@ import System.Environment (getArgs, lookupEnv)
 import System.IO (BufferMode (..), IOMode (AppendMode), hClose, hSetBuffering, openFile)
 import System.IO.Error (tryIOError)
 import System.Posix (Handler (Catch), UserID, getRealUserID, installHandler, setEffectiveGroupID, setEffectiveUserID, sigHUP)
-import System.Timeout (timeout)
 import Text.Printf (printf)
 
 -- dnsext-* deps
@@ -85,8 +84,7 @@ run ruid readConfig = do
 runConfig :: TimeCache -> GlobalCache -> Control -> [(String, IO Int64)] -> UserID -> Config -> IO ()
 runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = do
     -- Setup
-    let tmout = timeout cnf_resolve_timeout
-        check_for_v6_ns
+    let check_for_v6_ns
             | cnf_disable_v6_ns = pure True
             | otherwise = do
                 let disabled _ = putStrLn "cnf_disable_v6_ns is False, but disabling, because IPv6 is not supported." $> True
@@ -133,7 +131,6 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
                         , reloadInfo_ = reloadInfo
                         , nsid_ = cnf_nsid
                         , updateHistogram_ = updateHistogram
-                        , timeout_ = tmout
                         }
             --  filled env available
             (sm, killSM) <- ST.newSessionTicketManager' ST.defaultConfig{ST.ticketLifetime = cnf_tls_session_ticket_lifetime}
