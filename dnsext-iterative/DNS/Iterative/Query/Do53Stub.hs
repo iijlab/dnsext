@@ -94,14 +94,17 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
--- | one-shot UDP resolver
+-- | get one-shot UDP response
+--   - intentionaly not checks SequenceNumberMismatch and QuestionMismatch
+--   - purpose of applying the subsequent fallback strategy.
 --   - ignoring rinfoUDPRetry
 --   - no fallback for NoEDNS case
---   - raise on mismatch responses
-udpResolver1 :: OneshotResolver
-udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = do
+udpGetResponse1
+    :: ResolveInfo -> Question -> QueryControls
+    -> IO (Either DNSError (Identifier, Reply))
+udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = tryDNS qtag $ do
     logNoShort qtag
-    tryDNS qtag (go qctl0)
+    go qctl0
   where
     logNoShort s = unless ractionShortLog (blockingIO "log" $ ractionLog Log.DEMO Nothing [s])
     tag = nameTag ri "UDP"
@@ -122,12 +125,12 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
         let qry = encodeQuery ident q qctl
         _ <- send qry
         let tx = BS.length qry
-        recvAnswer ident recv tx
+        (,) ident <$> recvAnswer recv tx
 
-    recvAnswer ident recv tx = do
+    recvAnswer recv tx = do
         ans <- recv
         now <- ractionGetTime
-        let errLogs n e s = ["udpResolver1.recvAnswer: " ++ n ++ ": e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
+        let errLogs n e s = ["udpGetResponse1.recvAnswer: " ++ n ++ ": e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
         case decodeAt now ans of
             Left e -> do
                 ractionLog Log.DEBUG Nothing $
@@ -137,21 +140,14 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                         dumpBS = ("\"" ++) . (++ "\"") . foldr (\w s -> "\\x" ++ showHex8 w s) "" . BS.unpack
                      in errLogs "decodeAt Left" e (dumpBS ans)
                 E.throwIO e
-            Right msg ->
-                casesResp q ident msg mismatch match
-              where
-                match = do
-                    let rx = BS.length ans
-                    return $
-                        Reply
-                            { replyTag = tag
-                            , replyDNSMessage = msg
-                            , replyTxBytes = tx
-                            , replyRxBytes = rx
-                            }
-                mismatch e = do
-                    ractionLog Log.DEBUG Nothing $ errLogs "casesResp error" e $ show msg
-                    E.throwIO e
+            Right msg -> do
+                let rx = BS.length ans
+                return Reply
+                    { replyTag = tag
+                    , replyDNSMessage = msg
+                    , replyTxBytes = tx
+                    , replyRxBytes = rx
+                    }
 
     open = do
         let host = show rinfoIP
@@ -164,6 +160,21 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
             return s
 
     close_ s = sblockingIO s "close" (close s)
+{- FOURMOLU_ENABLE -}
+
+{- FOURMOLU_DISABLE -}
+-- | one-shot UDP resolver
+--   - ignoring rinfoUDPRetry
+--   - no fallback for NoEDNS case
+--   - raise on mismatch responses
+udpResolver1 :: OneshotResolver
+udpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}, ..} q qctl0 = do
+    udpGetResponse1 ri q qctl0 >>= either (return . Left) go
+  where
+    errLogs e s = ["udpResolver1: mismatch error: " ++ "e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
+    go (ident, rply@Reply{replyDNSMessage = msg}) = do
+        let mismatch e = ractionLog Log.DEBUG Nothing (errLogs e $ show msg) $> Left e
+        casesResp q ident msg mismatch (return $ Right rply)
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
