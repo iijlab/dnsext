@@ -151,7 +151,7 @@ Norec と Do53Stub では、次のことをしない。
 
 - `Do53Stub.udpTcpResolver1` の `caseNoEDNS`：FormErr で EDNS を外して送り直している。移植元から持ってきたもので、削除するか、上位に移す予定。
 - `Do53Stub` の `recvAnswer`：照合に通らない UDP パケットを捨てて受信を続けるループがある。一方で、デコードに失敗したときはすぐ終わる。どちらも見直す予定。
-- DNS-0x20（#277、#284）：case を混ぜる処理を `Norec` で、表記を変えて返すサーバへの問い合わせ直しを `Do53Stub` で行っている。巻き戻して、`ResolveJust` で作り直す予定。原則とのずれの内訳は `docs/pr-lessons.md` にある。
+- DNS-0x20（#277、#284）：case を混ぜる処理を `Norec` で、表記を変えて返すサーバへの問い合わせ直しを `Do53Stub` で行っている。巻き戻して、`ResolveJust` で作り直す予定。原則とのずれの内訳は `CLAUDE-pr-lessons.md` にある。
 
 ## 変更するときの進め方
 
