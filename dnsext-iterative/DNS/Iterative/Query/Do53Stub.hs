@@ -64,15 +64,16 @@ timeoutDNS' tag micro action = maybe (throwIO $ DNSErrorInfo TimeoutExpired tag)
 udpTcpResolver1 :: OneshotResolver
 udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
     WStats.setThreadId ractionBlockingStat =<< myThreadId
-    er1 <- udpResolver1 ri q qctl0
+    er1 <- udpGetResponse1 ri q qctl0
     dispatch qctl0 er1 $ Just $ \qctl1 -> do
-        er2 <- udpResolver1 ri q qctl1
+        er2 <- udpGetResponse1 ri q qctl1
         dispatch qctl1 er2 Nothing
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
     dispatch _qctl (Left e) _                       = return (Left e)
-    dispatch  qctl (Right rply@Reply{replyDNSMessage = msg}) mayNoEDNS
+    dispatch  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) mayNoEDNS
+        | casesResp q ident msg (\_ -> True) False  = tcpResolver1 ri q qctl
         | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
         | trunCation (flags msg)                    = tcpResolver1 ri q qctl
         | otherwise                                 = return (Right rply)
