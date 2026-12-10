@@ -76,6 +76,7 @@ testResponseA =
                 , qtype = A
                 , qclass = IN
                 }
+        , questionCase = lowerCase
         , answer =
             [ ResourceRecord
                 "492056364.qzone.qq.com."
@@ -181,6 +182,7 @@ testResponseTXT =
                 , qtype = TXT
                 , qclass = IN
                 }
+        , questionCase = lowerCase
         , answer =
             [ ResourceRecord
                 "492056364.qzone.qq.com."

@@ -28,6 +28,10 @@ module DNS.Types (
 
     -- * Question
     Question (..),
+    QNameCase (..),
+    lowerCase,
+    qnameCase,
+    inCase,
     CLASS (IN, CH, CL_ANY),
     fromCLASS,
 
