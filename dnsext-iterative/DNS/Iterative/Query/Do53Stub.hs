@@ -20,7 +20,7 @@ import qualified DNS.Log as Log
 import qualified DNS.WorkerStats as WStats
 
 -- dnsext packages
-import DNS.Do53.Client (FlagOp (FlagClear), QueryControls, ednsEnabled)
+import DNS.Do53.Client (FlagOp (FlagClear, FlagSet), extDO, QueryControls, qctlEdns, ednsEnabled)
 import DNS.Do53.Internal
 
 -- other packages
@@ -78,7 +78,8 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
         | trunCation (flags msg)                    = tcpResolver1 ri q qctl
         | otherwise                                 = return (Right rply)
       where
-        askNoEDNS = qctl' /= qctl && formErrNoEDNS
+        askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
+        dok = extDO (qctlEdns qctl) == FlagSet
         qctl' = ednsEnabled FlagClear <> qctl
         formErrNoEDNS = rcode msg == FormatErr && ednsHeader msg == NoEDNS
 {- FOURMOLU_ENABLE -}
