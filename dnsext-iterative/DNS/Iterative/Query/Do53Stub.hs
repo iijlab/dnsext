@@ -39,18 +39,6 @@ casesResp q seqno resp mismatch match
     | otherwise                 = match
 {- FOURMOLU_ENABLE -}
 
-{- FOURMOLU_DISABLE -}
-casesNoEDNS :: Reply -> QueryControls -> (QueryControls -> a) -> a -> a
-casesNoEDNS rply qctl0 noEDNS edns
-    | rc == FormatErr && eh == NoEDNS && qctl /= qctl0  = noEDNS qctl
-    | otherwise                                         = edns
-  where
-    ans = replyDNSMessage rply
-    rc = rcode ans
-    eh = ednsHeader ans
-    qctl = ednsEnabled FlagClear <> qctl0
-{- FOURMOLU_ENABLE -}
-
 fromIOException :: String -> E.IOException -> DNSError
 fromIOException tag ioe = NetworkFailure (SomeException ioe) tag
 
@@ -77,20 +65,21 @@ udpTcpResolver1 :: OneshotResolver
 udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
     WStats.setThreadId ractionBlockingStat =<< myThreadId
     er1 <- udpResolver1 ri q qctl0
-    case er1 of
-        e1@(Left {})                  -> return e1
-        __@(Right rply1)              -> casesNoEDNS rply1 qctl0 noEDNS (handleTC rply1 qctl0)
+    dispatch qctl0 er1 $ Just $ \qctl1 -> do
+        er2 <- udpResolver1 ri q qctl1
+        dispatch qctl1 er2 Nothing
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
-    handleTC rply qctl
-        | tc         = tcpResolver1 ri q qctl
-        | otherwise  = return $ Right rply
+    dispatch _qctl (Left e) _                       = return (Left e)
+    dispatch  qctl (Right rply@Reply{replyDNSMessage = msg}) mayNoEDNS
+        | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
+        | trunCation (flags msg)                    = tcpResolver1 ri q qctl
+        | otherwise                                 = return (Right rply)
       where
-        tc = trunCation $ flags $ replyDNSMessage rply
-    noEDNS qctl1 = do
-        er2 <- udpResolver1 ri q qctl1
-        either (return . Left) (`handleTC` qctl1) er2
+        askNoEDNS = qctl' /= qctl && formErrNoEDNS
+        qctl' = ednsEnabled FlagClear <> qctl
+        formErrNoEDNS = rcode msg == FormatErr && ednsHeader msg == NoEDNS
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
