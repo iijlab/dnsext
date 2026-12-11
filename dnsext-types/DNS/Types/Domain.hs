@@ -798,7 +798,16 @@ labelsCount = Array.numElements . wireLabels_
 
 ----------------------------------------------------------------
 
+-- | Folding upper case letters of ASCII only (RFC 4343 Sec 2 and 3).
+--   The other octets, including letters of Latin-1, are left as they are.
+--
+-- >>> Short.unpack $ lowercase $ Short.pack [0x41, 0x5a, 0x40, 0x5b, 0xc9, 0xe9]
+-- [97,122,64,91,201,233]
 lowercase :: ShortByteString -> ShortByteString
 lowercase s
-    | Short.any isUpper s = Short.map toLower s
+    | Short.any isAsciiUpper s = Short.map fold s
     | otherwise = s
+  where
+    fold w
+        | isAsciiUpper w = w + 0x20
+        | otherwise = w
