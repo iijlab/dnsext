@@ -30,21 +30,26 @@ import qualified Network.Socket.ByteString as NSB
 -- this package
 import DNS.Iterative.Imports
 
--- | Check response for a matching identifier and question.  If we ever do
--- pipelined TCP, we'll need to handle out of order responses.  See:
--- https://tools.ietf.org/html/rfc7766#section-7
-checkResp :: Question -> Identifier -> DNSMessage -> Bool
-checkResp q seqno = isNothing . checkRespM q seqno
+{- FOURMOLU_DISABLE -}
+-- | Check response for a matching identifier and question.
+casesResp :: Question -> Identifier -> DNSMessage -> (DNSError -> a) -> a -> a
+casesResp q seqno resp mismatch match
+    | identifier resp /= seqno  = mismatch SequenceNumberMismatch
+    | q /= question resp        = mismatch QuestionMismatch
+    | otherwise                 = match
+{- FOURMOLU_ENABLE -}
 
-caseNoEDNS :: Reply -> QueryControls -> Maybe QueryControls
-caseNoEDNS rply qctl0
-    | rc == FormatErr && eh == NoEDNS && qctl /= qctl0 = Just qctl
-    | otherwise = Nothing
+{- FOURMOLU_DISABLE -}
+casesNoEDNS :: Reply -> QueryControls -> (QueryControls -> a) -> a -> a
+casesNoEDNS rply qctl0 noEDNS edns
+    | rc == FormatErr && eh == NoEDNS && qctl /= qctl0  = noEDNS qctl
+    | otherwise                                         = edns
   where
     ans = replyDNSMessage rply
     rc = rcode ans
     eh = ednsHeader ans
     qctl = ednsEnabled FlagClear <> qctl0
+{- FOURMOLU_ENABLE -}
 
 fromIOException :: String -> E.IOException -> DNSError
 fromIOException tag ioe = NetworkFailure (SomeException ioe) tag
@@ -74,13 +79,7 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
     er1 <- udpResolver1 ri q qctl0
     case er1 of
         e1@(Left {})                  -> return e1
-        __@(Right rply1)  -> case caseNoEDNS rply1 qctl0 of
-            Nothing                   -> handleTC rply1 qctl0
-            Just qctl1            -> do
-                er2 <- udpResolver1 ri q qctl1
-                case er2 of
-                    e2@(Left {})      -> return e2
-                    __@(Right rply2)  -> handleTC rply2 qctl1
+        __@(Right rply1)              -> casesNoEDNS rply1 qctl0 noEDNS (handleTC rply1 qctl0)
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
@@ -89,7 +88,9 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
         | otherwise  = return $ Right rply
       where
         tc = trunCation $ flags $ replyDNSMessage rply
-
+    noEDNS qctl1 = do
+        er2 <- udpResolver1 ri q qctl1
+        either (return . Left) (`handleTC` qctl1) er2
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
@@ -125,6 +126,7 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
     recvAnswer ident recv tx = do
         ans <- recv
         now <- ractionGetTime
+        let errLogs n e s = ["udpResolver1.recvAnswer: " ++ n ++ ": e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
         case decodeAt now ans of
             Left e -> do
                 ractionLog Log.DEBUG Nothing $
@@ -132,10 +134,12 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                             | w >= 16 = showHex w
                             | otherwise = ('0' :) . showHex w
                         dumpBS = ("\"" ++) . (++ "\"") . foldr (\w s -> "\\x" ++ showHex8 w s) "" . BS.unpack
-                     in ["udpResolver1.recvAnswer: decodeAt Left: ", show rinfoIP ++ ", ", dumpBS ans]
+                     in errLogs "decodeAt Left" e (dumpBS ans)
                 E.throwIO e
-            Right msg
-                | checkResp q ident msg -> do
+            Right msg ->
+                casesResp q ident msg mismatch match
+              where
+                match = do
                     let rx = BS.length ans
                     return $
                         Reply
@@ -144,12 +148,8 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = 
                             , replyTxBytes = tx
                             , replyRxBytes = rx
                             }
-                -- Just ignoring a wrong answer.
-                | otherwise -> do
-                    ractionLog
-                        Log.DEBUG
-                        Nothing
-                        ["udpResolver1.recvAnswer: checkResp error: ", show rinfoIP, ", ", show msg]
+                mismatch e = do
+                    ractionLog Log.DEBUG Nothing $ errLogs "casesResp error" e $ show msg
                     recvAnswer ident recv tx
 
     open = do
@@ -208,8 +208,9 @@ vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0
         now <- ractionGetTime
         case decodeAt now bs of
             Left e -> E.throwIO e
-            Right msg -> case checkRespM q ident msg of
-                Nothing ->
+            Right msg -> casesResp q ident msg E.throwIO match
+              where
+                match =
                     return $
                         Reply
                             { replyTag = tag
@@ -217,7 +218,6 @@ vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0
                             , replyTxBytes = tx
                             , replyRxBytes = BS.length bs
                             }
-                Just err -> E.throwIO err
 
 withSockBucket :: Socket -> (Int -> IO a) -> IO a
 withSockBucket sock k = do
