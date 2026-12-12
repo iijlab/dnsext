@@ -36,6 +36,7 @@ import Data.Word (Word16)
 import qualified Auth
 import Config
 import Exception
+import HealthCheck (healthCheck)
 import KeyFile
 import Net
 import Notify
@@ -72,6 +73,10 @@ main = reportingError $ do
         let onHUP = sequence_ (map zoneWakeUp zones) >> reopenLog
         void $ installHandler sigHUP (Catch onHUP) Nothing
         mapM_ (void . forkIO . syncZone env) zonerefs
+        -- Checkers of the targets, one for each zone which has any.
+        forM_ zonerefs $ \ref -> do
+            z <- readIORef ref
+            unless (null $ zoneSites z) $ void $ forkIO $ healthCheck env ref
         -- AXFR servers: TCP
         -- Counted across every address clove listens on, not once per
         -- address: a limit which each listener kept for itself would

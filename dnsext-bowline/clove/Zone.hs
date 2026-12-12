@@ -151,6 +151,7 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneBatches = batches
             , zoneRRs = []
             , zoneSites = sites
+            , zoneChecked = []
             , zoneStatus = noStatus
             , zoneReady = False
             , zoneFromFile = fromFile source
@@ -410,7 +411,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         status <-
             if null sites
                 then pure noStatus
-                else Status <$> loadMarks sites (zoneDir </> "down")
+                else Status (zoneChecked z) <$> loadMarks sites (zoneDir </> "down")
         -- Signed again only for something new, a rollover or a change in
         -- what the sites serve, so that the serial moves exactly when the
         -- zone does (#312).
