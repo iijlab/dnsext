@@ -158,6 +158,7 @@ executable clove
                       Config
                       Exception
                       GeoIP
+                      Gslb
                       HealthCheck
                       KeyFile
                       Meta

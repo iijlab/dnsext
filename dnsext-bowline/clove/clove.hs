@@ -37,6 +37,7 @@ import Data.Word (Word16)
 import qualified Auth
 import Config
 import Exception
+import Gslb (updateMeta)
 import HealthCheck (healthCheck)
 import KeyFile
 import Meta (metaName)
