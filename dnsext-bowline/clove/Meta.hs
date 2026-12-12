@@ -13,6 +13,7 @@ module Meta (
     metaOf,
     metaRecords,
     readMeta,
+    regionOf,
     denialOf,
     weighted,
     answerFromMeta,
@@ -22,6 +23,9 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Char8 as C8
 import qualified Data.ByteString.Lazy as BL
+import Data.IP
+import qualified Data.IP.RouteTable as T
+import Data.Maybe (fromMaybe)
 
 import DNS.Auth.Algorithm (getAnswer)
 import DNS.Auth.DB (DB)
@@ -31,9 +35,12 @@ import DNS.Types.Decode (decodeResourceRecord)
 import DNS.Types.Encode (encodeResourceRecord)
 import qualified DNS.Types.Opaque as Opaque
 
+import Net (unmap)
+
 -- $setup
 -- >>> :seti -XOverloadedStrings
 -- >>> let a i = ResourceRecord "www.example." A IN 60 (rd_a i)
+-- >>> import qualified Data.IP.RouteTable as T
 -- >>> let soa = ResourceRecord "example." SOA IN 60 (rd_soa "ns.example." "hostmaster.example." 7 3600 600 86400 60)
 
 -- | A signed RRset of one site, with the RRSIG over it.
@@ -61,13 +68,17 @@ data Meta = Meta
     -- ^ The serial of the zone this goes with
     , metaSites :: [MetaSite]
     , metaDenials :: [MetaDenial]
+    , metaRanges4 :: T.IPRTable IPv4 String
+    -- ^ The region of each network
+    , metaRanges6 :: T.IPRTable IPv6 String
     }
     deriving (Eq, Show)
 
 -- | Private use types (RFC 6895 Sec 3.1).
-typeSite, typeDenial, typeProbe :: TYPE
+typeSite, typeDenial, typeRange, typeProbe :: TYPE
 typeSite = toTYPE 65280
 typeDenial = toTYPE 65281
+typeRange = toTYPE 65282
 
 -- | A type no zone has, asked to have the zone say what it has.
 typeProbe = toTYPE 65534
@@ -98,7 +109,7 @@ metaOf dom = case toRepresentation dom of
 
 -- | The meta zone, its SOA first, with the serial of the zone.
 --
--- >>> let m = Meta (Serial 7) [MetaSite "" "www.example." "tokyo1" 3 [a "192.0.2.1"]] [MetaDenial "jp" "www.example." []]
+-- >>> let m = Meta (Serial 7) [MetaSite "" "www.example." "tokyo1" 3 [a "192.0.2.1"]] [MetaDenial "jp" "www.example." []] (T.fromList [("192.0.2.0/24", "jp")]) (T.fromList [("2001:db8::/32", "jp")])
 -- >>> readMeta (metaRecords "example." soa m) == Right m
 -- True
 metaRecords :: Domain -> ResourceRecord -> Meta -> [ResourceRecord]
@@ -107,7 +118,11 @@ metaRecords zone soarr Meta{..} =
         : [ rr typeSite $ str msRegion <> dom msTarget <> str msSite <> B.word8 (fromIntegral msWeight) <> rrs msRRs | MetaSite{..} <- metaSites
           ]
         ++ [rr typeDenial $ str mdRegion <> dom mdTarget <> rrs mdRRs | MetaDenial{..} <- metaDenials]
+        ++ [rr typeRange $ str r <> B.word8 4 <> B.word8 (fromIntegral $ mlen n) <> bytes (fromIPv4 $ addr n) | (n, r) <- T.toList metaRanges4]
+        ++ [ rr typeRange $ str r <> B.word8 6 <> B.word8 (fromIntegral $ mlen n) <> bytes (fromIPv6b $ addr n) | (n, r) <- T.toList metaRanges6
+           ]
   where
+    bytes = mconcat . map (B.word8 . fromIntegral)
     name = metaName zone
     rr typ b = ResourceRecord name typ IN 0 $ rd_unknown typ $ Opaque.fromByteString $ BL.toStrict $ B.toLazyByteString b
     str s = let bs = C8.pack s in B.word8 (fromIntegral $ BS.length bs) <> B.byteString bs
@@ -122,7 +137,8 @@ readMeta (soarr : rest) = case fromRData $ rdata soarr of
     Just soa -> do
         sites <- mapM site [o | r <- rest, rrtype r == typeSite, Just o <- [opaque r]]
         denials <- mapM denial [o | r <- rest, rrtype r == typeDenial, Just o <- [opaque r]]
-        Right $ Meta (soa_serial soa) sites denials
+        ranges <- mapM range [o | r <- rest, rrtype r == typeRange, Just o <- [opaque r]]
+        Right $ Meta (soa_serial soa) sites denials (T.fromList [x | Left x <- ranges]) (T.fromList [x | Right x <- ranges])
   where
     opaque r = (\(RD_Unknown _ o) -> Opaque.toByteString o) <$> fromRData (rdata r)
     site bs0 = do
@@ -137,6 +153,12 @@ readMeta (soarr : rest) = case fromRData $ rdata soarr of
         (target, bs2) <- str bs1
         xs <- rrs bs2
         Right $ MetaDenial region (fromRepresentation target) xs
+    range bs0 = do
+        (region, bs1) <- str bs0
+        case BS.unpack bs1 of
+            4 : len : ws | length ws == 4 -> Right $ Left (makeAddrRange (toIPv4 $ map fromIntegral ws) (fromIntegral len), region)
+            6 : len : ws | length ws == 16 -> Right $ Right (makeAddrRange (toIPv6b $ map fromIntegral ws) (fromIntegral len), region)
+            _ -> Left "a broken range"
     str bs = case BS.uncons bs of
         Just (n, r) | BS.length r >= fromIntegral n -> Right (C8.unpack $ BS.take (fromIntegral n) r, BS.drop (fromIntegral n) r)
         _ -> Left "short"
@@ -150,6 +172,16 @@ readMeta (soarr : rest) = case fromRData $ rdata soarr of
             (x :) <$> rrs more
 
 ----------------------------------------------------------------
+
+-- | The region of a client, empty for the default one.
+--
+-- >>> let m = Meta (Serial 7) [] [] (T.fromList [("192.0.2.0/24", "jp")]) T.empty
+-- >>> map (regionOf m) ["192.0.2.1", "198.51.100.1", "::ffff:192.0.2.1", "2001:db8::1"]
+-- ["jp","","jp",""]
+regionOf :: Meta -> IP -> String
+regionOf meta ip = case unmap ip of
+    IPv4 a -> fromMaybe "" $ T.lookup (makeAddrRange a 32) $ metaRanges4 meta
+    IPv6 a -> fromMaybe "" $ T.lookup (makeAddrRange a 128) $ metaRanges6 meta
 
 -- | The signed NSEC or NSEC3 which a zone gives for a type the name
 --   does not have, which lists the types it has.

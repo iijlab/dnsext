@@ -8,6 +8,7 @@ module Site (
     Target (..),
     Region (..),
     Method (..),
+    Gslb (..),
     HealthCheckConf (..),
     Sites,
     Mark (..),
@@ -104,6 +105,17 @@ data Region = Region
 -- | How the zone reaches the secondaries (design/GSLB.md).
 data Method = ByAxfr | CloveAxfr deriving (Eq, Show)
 
+-- | What the file named by @gslb-file@ says.
+data Gslb = Gslb
+    { gslbRegions :: [Region]
+    , gslbMethod :: Method
+    , gslbGeoIP :: FilePath
+    -- ^ The MMDB file the regions of @transfer: clove-axfr@ are
+    --   looked up in
+    , gslbSites :: Sites
+    }
+    deriving (Eq, Show)
+
 type Sites = [(Domain, Target)]
 
 -- | How the addresses of a target are checked: by connecting to them
@@ -143,9 +155,9 @@ noStatus = Status [] []
 --   The sites after a @group@ are in it, up to the next @group@,
 --   @region@ or @target@.
 --
--- >>> (\(_, _, x) -> x == sites) <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
+-- >>> (== sites) . gslbSites <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
 -- True
--- >>> (\(_, _, x) -> map (healthCheckPort . targetHealthCheck . snd) x) <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
+-- >>> map (healthCheckPort . targetHealthCheck . snd) . gslbSites <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
 -- [443]
 -- >>> makeSites "example." [("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "tokyo")]
 -- *** Exception: user error (www.example.: no such group or site: tokyo)
@@ -169,7 +181,7 @@ noStatus = Status [] []
 -- A target with @in-region@ takes what it leaves out from the one without.
 --
 -- >>> let regional = [("site", s "tokyo"), ("addrs", s "192.0.2.1"), ("site", s "virginia"), ("addrs", s "198.51.100.1"), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("region", s "us"), ("key", s "us.example."), ("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "sorry")]
--- >>> (rs, _, [(_, t)]) <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
+-- >>> Gslb rs _ _ [(_, t)] <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
 -- >>> rs
 -- [Region {regionName = "us", regionKey = Just "us.example.", regionCountries = []}]
 -- >>> [(r, map groupName $ targetFailover u, siteName $ targetFinalSite u) | (r, u) <- targetRegions t]
@@ -189,10 +201,16 @@ noStatus = Status [] []
 --
 -- With @transfer: clove-axfr@, a region is given by countries.
 --
--- >>> let cs = ("transfer", s "clove-axfr") : take 6 regional
+-- >>> let cs = ("transfer", s "clove-axfr") : ("geoip-file", s "country.mmdb") : take 6 regional
 -- >>> let www' = [("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "sorry")]
--- >>> (\(rs', m, _) -> (rs', m)) <$> makeSites "example." (cs ++ [("region", s "jp"), ("country", CV_Strings ["JP", "KR"])] ++ www')
+-- >>> (\g -> (gslbRegions g, gslbMethod g)) <$> makeSites "example." (cs ++ [("region", s "jp"), ("country", CV_Strings ["JP", "KR"])] ++ www')
 -- ([Region {regionName = "jp", regionKey = Nothing, regionCountries = ["JP","KR"]}],CloveAxfr)
+-- >>> makeSites "example." $ ("geoip-file", s "country.mmdb") : drop 2 cs ++ www'
+-- *** Exception: user error (transfer: axfr has no geoip-file)
+-- ...
+-- >>> makeSites "example." $ take 1 cs ++ drop 2 cs ++ [("region", s "jp"), ("country", s "JP")] ++ www'
+-- *** Exception: user error (geoip-file: none for the regions)
+-- ...
 -- >>> makeSites "example." $ cs ++ [("region", s "jp"), ("country", s "JP"), ("region", s "kr"), ("country", CV_Strings ["KR", "JP"])] ++ www'
 -- *** Exception: user error (country given more than once: JP)
 -- ...
@@ -208,7 +226,7 @@ noStatus = Status [] []
 --
 -- >>> let grouped = [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("group", s "tokyo"), ("site", s "tokyo1"), ("addrs", s "192.0.2.1"), ("weight", CV_Int 3)]
 -- >>> let www = [("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "sorry"]), ("final-site", s "sorry")]
--- >>> (_, _, [(_, gt)]) <- makeSites "example." $ grouped ++ www
+-- >>> Gslb _ _ _ [(_, gt)] <- makeSites "example." $ grouped ++ www
 -- >>> [(groupName g, [(siteName x, siteWeight x) | x <- groupSites g]) | g <- targetFailover gt]
 -- [("tokyo",[("tokyo1",3)]),("sorry",[("sorry",1)])]
 -- >>> makeSites "example." $ grouped ++ [("site", s "tokyo2"), ("addrs", s "192.0.2.2")] ++ www
@@ -235,10 +253,11 @@ noStatus = Status [] []
 -- >>> makeSites "example." $ grouped ++ [("site", s "tokyo2"), ("addrs", s "192.0.2.2"), ("weight", CV_Int 256)] ++ www
 -- *** Exception: user error (tokyo2: weight: not in 1..255)
 -- ...
-makeSites :: Domain -> [Conf] -> IO ([Region], Method, Sites)
+makeSites :: Domain -> [Conf] -> IO Gslb
 makeSites zone conf = do
     ref0 <- newIORef []
     transfer <- getting ref0 before "transfer" id "axfr"
+    geoip <- getting ref0 before "geoip-file" id ""
     checkUnknown "" ref0 before
     checkRepeated "" before
     method <- case transfer :: String of
@@ -249,6 +268,9 @@ makeSites zone conf = do
     dupl "region" $ map regionName regions
     dupl "key" [toRepresentation k | Just k <- map regionKey regions]
     dupl "country" $ concatMap regionCountries regions
+    case method of
+        ByAxfr -> unless (null geoip) $ failure "transfer: axfr has no geoip-file"
+        CloveAxfr -> when (null geoip && not (null regions)) $ failure "geoip-file: none for the regions"
     placed <- place Nothing False sections
     sites <- mapM makeSite [(g, c) | Right (g, c) <- placed]
     names <- mapM makeGroupName [c | Left c <- placed]
@@ -266,7 +288,7 @@ makeSites zone conf = do
     dupl "target" $ map (toRepresentation . fst3) bases
     regionals <- mapM (makeTarget method env regions [(d, t) | (d, _, t) <- bases]) $ targetsOf True
     dupl "target with in-region" [toRepresentation d ++ " " ++ r | (d, r, _) <- regionals]
-    pure (regions, method, [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases])
+    pure $ Gslb regions method geoip [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases]
   where
     (before, rest0) = break begins conf
     sections = loop rest0
@@ -397,7 +419,7 @@ failure = E.ioError . E.userError
 -- | The regions and the sites of a zone, from the file named by
 --   @gslb-file@.  This function throws 'IOError', also when there is no
 --   such file.
-loadSites :: Domain -> FilePath -> IO ([Region], Method, Sites)
+loadSites :: Domain -> FilePath -> IO Gslb
 loadSites zone file = do
     there <- doesFileExist file
     unless there $ failure $ "gslb-file: no such file: " ++ file
