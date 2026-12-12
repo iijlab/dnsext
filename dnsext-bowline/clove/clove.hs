@@ -78,7 +78,7 @@ main = reportingError $ do
         -- Checkers of the targets, one for each zone which has any.
         forM_ zonerefs $ \ref -> do
             z <- readIORef ref
-            unless (null $ zoneSites z) $ void $ forkIO $ healthCheck env ref
+            unless (null $ gslbSites $ zoneGslb z) $ void $ forkIO $ healthCheck env ref
         -- AXFR servers: TCP
         -- Counted across every address clove listens on, not once per
         -- address: a limit which each listener kept for itself would
@@ -497,7 +497,7 @@ notifyWithZone env zoneref = do
             [ notify env key name ip zoneNotifyPort
             | (key, name) <-
                 (zoneNotifyKey, zoneName)
-                    : [(zoneNotifyKey, metaName zoneName) | isJust zoneMetaDB]
-                    ++ [(Just k, zoneName) | (_, Just k) <- zoneRegions]
+                    : [(zoneNotifyKey, metaName zoneName) | isJust $ versionsMeta zoneVersions]
+                    ++ [(Just k, zoneName) | (_, Just k) <- gslbRegions zoneGslb]
             , ip <- zoneNotifyAddrs
             ]

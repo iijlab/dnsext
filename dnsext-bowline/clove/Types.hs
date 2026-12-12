@@ -18,7 +18,7 @@ import DNS.Types
 import DNS.Types.Time (EpochTime)
 
 import Meta (Meta)
-import Site (HealthCheckConf, Method, Sites, Status)
+import Site (HealthCheckConf, Method (..), Sites, Status, noStatus)
 
 ----------------------------------------------------------------
 
@@ -105,35 +105,14 @@ data Zone = Zone
     --   the same for every peer, so it is kept.  A new one of these is
     --   made wherever 'zoneDB' is, and never anywhere else, so the two
     --   cannot come apart.
-    , zoneRegionDBs :: [(String, (DB, IORef (Maybe [[ResourceRecord]])))]
-    -- ^ The version of each region, in the shape of 'zoneDB' and
-    --   'zoneBatches' (design/GSLB.md)
     , zoneRRs :: [ResourceRecord]
     -- ^ Records last obtained from the source, kept so that the zone
     --   can be signed again without transferring it again.
-    , zoneSites :: Sites
-    , zoneMethod :: Method
-    , zoneRegions :: [(String, Maybe TSIGKey)]
-    -- ^ Each region, with the key its version is chosen by, which
-    --   only @transfer: axfr@ has
-    , zoneMetaDB :: Maybe (DB, IORef (Maybe [[ResourceRecord]]))
-    -- ^ The meta zone a primary with @transfer: clove-axfr@
-    --   transfers, in the shape of 'zoneDB' and 'zoneBatches'
-    , zoneRanges :: ([(AddrRange IPv4, String)], [(AddrRange IPv6, String)])
-    , zoneECS :: Bool
-    -- ^ Whether the meta zone says to use the client subnet
-    -- ^ The networks of each region, read from @geoip-file@
-    , zoneMeta :: Maybe Meta
-    -- ^ The meta zone a secondary chooses answers from
-    , zoneMetaWanted :: Bool
-    -- ^ Whether a notify for the meta zone has come since it was last
-    --   asked for
-    , zoneMetaTried :: Maybe Serial
-    -- ^ The serial of the zone the meta zone was last asked for with
+    , zoneGslb :: Gslb
+    , zoneVersions :: Versions
     , zoneChecked :: [(HealthCheckConf, IP)]
     -- ^ The addresses the checks found down, with how they were checked
-    , zoneStatus :: Status
-    -- ^ What the zone was last signed with
+    , zoneMeta :: MetaState
     , zoneReady :: Bool
     , zoneFromFile :: Bool
     , zoneAnswered :: EpochTime
@@ -195,12 +174,59 @@ data Sender
       --   be bound to, and the time it was checked at
       SignedWith TSIGKey Opaque EpochTime
 
+-- | A version of the zone with what it is cut into for transfers, in
+--   the shape of 'zoneDB' and 'zoneBatches'.
+type Version = (DB, IORef (Maybe [[ResourceRecord]]))
+
+-- | What a primary makes of @gslb-file@ (design/GSLB.md).
+data Gslb = Gslb
+    { gslbSites :: Sites
+    , gslbMethod :: Method
+    , gslbRegions :: [(String, Maybe TSIGKey)]
+    -- ^ Each region, with the key its version is chosen by, which
+    --   only @transfer: axfr@ has
+    , gslbRanges :: ([(AddrRange IPv4, String)], [(AddrRange IPv6, String)])
+    -- ^ The networks of each region, read from @geoip-file@
+    , gslbECS :: Bool
+    -- ^ Whether the meta zone says to use the client subnet
+    }
+
+-- | A zone without @gslb-file@.
+noGslb :: Gslb
+noGslb = Gslb [] ByAxfr [] ([], []) False
+
+-- | What a primary signs besides the default version, for @gslb-file@.
+data Versions = Versions
+    { versionsRegions :: [(String, Version)]
+    , versionsMeta :: Maybe Version
+    -- ^ The meta zone of @transfer: clove-axfr@
+    , versionsStatus :: Status
+    -- ^ What they were signed with
+    }
+
+noVersions :: Versions
+noVersions = Versions [] Nothing noStatus
+
+-- | The meta zone as a secondary has it.
+data MetaState = MetaState
+    { metaCurrent :: Maybe Meta
+    -- ^ The meta zone answers are chosen from
+    , metaWanted :: Bool
+    -- ^ Whether a notify for the meta zone has come since it was last
+    --   asked for
+    , metaTried :: Maybe Serial
+    -- ^ The serial of the zone the meta zone was last asked for with
+    }
+
+noMetaState :: MetaState
+noMetaState = MetaState Nothing False Nothing
+
 -- | The zone as the sender sees it: a region's version for a message
 --   signed with that region's key, and the default one otherwise.
 versionFor :: Sender -> Zone -> Zone
-versionFor sender z = case [r | (r, Just k) <- zoneRegions z, senderKey sender == Just k] of
+versionFor sender z = case [r | (r, Just k) <- gslbRegions (zoneGslb z), senderKey sender == Just k] of
     r : _
-        | Just (db, batches) <- Prelude.lookup r (zoneRegionDBs z) ->
+        | Just (db, batches) <- Prelude.lookup r (versionsRegions $ zoneVersions z) ->
             z{zoneDB = db, zoneBatches = batches}
     _ -> z
 

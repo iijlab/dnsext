@@ -154,7 +154,7 @@ response Proto{..} seal zoneAlist sa sender query dom = case findZoneFor (qtype 
             then do
                 -- The meta zone only goes with the serial it was made
                 -- for (design/GSLB.md).
-                mreply <- case zoneMeta zone of
+                mreply <- case metaCurrent $ zoneMeta zone of
                     Just meta
                         | metaSerial meta == soa_serial (dbRD_SOA $ zoneDB zone) ->
                             answerWithMeta meta (fst <$> fromSockAddr sa) (zoneDB zone) query $ \n -> randomRIO (0, n - 1)
@@ -211,7 +211,7 @@ handleNotify Proto{..} seal zoneAlist sa sender query = case lookup dom zoneAlis
     -- A notify for the meta zone is judged as one for the zone
     -- (design/GSLB.md).
     Nothing -> case metaOf dom >>= (`lookup` zoneAlist) of
-        Just zoneref -> judge zoneref $ atomicModifyIORef' zoneref $ \z -> (z{zoneMetaWanted = True}, ())
+        Just zoneref -> judge zoneref $ atomicModifyIORef' zoneref $ \z -> (z{zoneMeta = (zoneMeta z){metaWanted = True}}, ())
         Nothing -> refuse
   where
     judge :: IORef Zone -> IO () -> IO ()

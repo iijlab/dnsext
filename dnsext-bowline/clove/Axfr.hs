@@ -74,7 +74,7 @@ tcpAllowAXFR sa sender msg zoneAlist = case List.lookup dom zoneAlist of -- exac
         Nothing -> return TransferRefused
         Just zoneref -> do
             zone <- readIORef zoneref
-            return $ case zoneMetaDB zone of
+            return $ case versionsMeta $ zoneVersions zone of
                 Just (db, batches) | zoneReady zone, granted zone -> TransferOk zone{zoneDB = db, zoneBatches = batches}
                 _ -> TransferRefused
     Just zoneref -> do
@@ -94,7 +94,7 @@ tcpAllowAXFR sa sender msg zoneAlist = case List.lookup dom zoneAlist of -- exac
         Just key -> senderKey sender == Just key && (unlisted zone || byAddress zone)
         Nothing -> byAddress zone
     -- A region's key is granted that region's version (design/GSLB.md).
-    regional zone = any (\(_, k) -> isJust k && k == senderKey sender) $ zoneRegions zone
+    regional zone = any (\(_, k) -> isJust k && k == senderKey sender) $ gslbRegions $ zoneGslb zone
     unlisted zone = null (T.toList $ zoneAllowTransfer4 zone) && null (T.toList $ zoneAllowTransfer6 zone)
     -- A route table is asked for one family or the other, so which
     -- one the peer is has to be decided first, and an IPv4 peer seen
