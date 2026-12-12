@@ -49,7 +49,6 @@ module DNS.Do53.Internal (
 
     -- * Generating identifier
     singleGenId,
-    newConcurrentGenId,
 
     -- * Misc
     LookupEnv (..),
