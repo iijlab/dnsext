@@ -15,6 +15,7 @@ module Zone (
 import Control.Concurrent.STM
 import qualified Control.Exception as E
 import Control.Monad (unless, when)
+import qualified Data.ByteString as BS
 import Data.Function (on)
 import Data.IORef
 import Data.IP
@@ -41,6 +42,7 @@ import Algo
 import qualified Axfr
 import Config
 import Exception
+import GeoIP (countryRanges)
 import KeyFile
 import Meta
 import Net (unmapRange)
@@ -95,7 +97,9 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     -- configuration is fatal instead of being degraded into "unsigned".
     msigning <- withZoneName $ readSigning zcheck env zone zoneconf
     spoof <- withZoneName $ readSpoof zcheck zoneconf
-    (regions, method, sites) <- if null cnf_gslb_file then pure ([], ByAxfr, []) else withZoneName $ loadSites zone cnf_gslb_file
+    Gslb regions method geoip sites <-
+        if null cnf_gslb_file then pure (Gslb [] ByAxfr "" []) else withZoneName $ loadSites zone cnf_gslb_file
+    ranges <- if null geoip then pure ([], []) else withZoneName $ regionRanges env geoip regions
     regionKeys <-
         withZoneName $
             mapM (\r -> maybe (pure Nothing) (namedKey keys ("region " ++ regionName r ++ ": key") . toRepresentation) $ regionKey r) regions
@@ -160,6 +164,7 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneMethod = method
             , zoneRegions = [(regionName r, k) | (r, k) <- zip regions regionKeys]
             , zoneMetaDB = Nothing
+            , zoneRanges = ranges
             , zoneMeta = Nothing
             , zoneMetaWanted = False
             , zoneMetaTried = Nothing
@@ -199,6 +204,20 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     withZoneName action =
         action `E.catchIOError` \e ->
             E.ioError $ E.ioeSetErrorString e (zoneLabel zone ++ E.ioeGetErrorString e)
+
+-- | The networks of each region, from the countries the regions are
+--   given by.  A country with no network is worth a word: it is likely
+--   a typing mistake.
+regionRanges :: Env -> FilePath -> [Region] -> IO ([(AddrRange IPv4, String)], [(AddrRange IPv6, String)])
+regionRanges env file regions = do
+    db <- BS.readFile file
+    (r4, r6) <- either (E.ioError . E.userError . ((file ++ ": ") ++)) pure $ countryRanges (map fst countryRegion) db
+    let found = nub $ map snd r4 ++ map snd r6
+    mapM_ (\c -> envPutLines env WARNING Nothing [file ++ ": no network in the country " ++ c]) $ map fst countryRegion \\ found
+    let named = mapMaybe (\(n, c) -> (,) n <$> Data.List.lookup c countryRegion)
+    pure (named r4, named r6)
+  where
+    countryRegion = [(c, regionName r) | r <- regions, c <- regionCountries r]
 
 -- | Finding the key a setting names.  Naming one which is not in the
 --   key file is a mistake worth stopping for: the alternative is a zone
@@ -566,7 +585,8 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
                             | (r, d) <- ("", db) : [(r, d) | (r, (d, _)) <- rdbs]
                             , (name, _) <- sites
                             ]
-                        meta = Meta (soa_serial soa) ms ds
+                        (r4, r6) = zoneRanges z
+                        meta = Meta (soa_serial soa) ms ds (fromList r4) (fromList r6)
                     mdb <- makeDBforSecondary Unchecked (metaName zone) $ metaRecords zone soarr meta
                     Just . (,) mdb <$> newIORef Nothing
         -- Stored only after the zone has been built successfully so
