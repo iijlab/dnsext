@@ -5,19 +5,22 @@ module HealthCheck (
     step,
 ) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (mapConcurrently, mapConcurrently_)
 import qualified Control.Exception as E
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Data.IORef
 import Data.IP
 import Data.List (nub, sort)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Network.Socket
+import System.Exit (ExitCode (..))
+import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 
 import DNS.Log
+import DNS.Types (toRepresentation)
 
 import Exception
 import Site
@@ -71,12 +74,32 @@ healthCheck env zoneref = do
             port = " port " ++ show (healthCheckPort cc)
         unless (null changed) $
             envPutLines env WARNING Nothing [label ++ show ip ++ port ++ if u then " is up" else " is down" | (ip, u) <- changed]
+        unless (null $ healthCheckNotify cc) $
+            mapM_
+                (void . forkIO . notify env label (healthCheckNotify cc))
+                [ (toRepresentation name, ip, u)
+                | (ip, u) <- changed
+                , (name, t) <- zoneSites z
+                , (cc, ip) `elem` monitored [(name, t)] (zoneRRs z)
+                ]
         moved <- atomicModifyIORef' zoneref $ \z' ->
             let new = sort $ down ++ filter ((/= cc) . fst) (zoneChecked z')
              in (z'{zoneChecked = new}, new /= zoneChecked z')
         when moved $ zoneWakeUp z
         threadDelay $ healthCheckInterval cc * 1000000
         loop label cc healths'
+
+-- | Telling the program of a change: it is given the target, the
+--   address and @up@ or @down@, with no shell in between.
+notify :: Env -> String -> FilePath -> (String, IP, Bool) -> IO ()
+notify env label prog (name, ip, u) = do
+    r <- trySync $ readProcessWithExitCode prog [name, show ip, if u then "up" else "down"] ""
+    case r of
+        Right (ExitSuccess, _, _) -> pure ()
+        Right (ExitFailure n, _, err) -> warn $ "exit " ++ show n ++ ": " ++ takeWhile (/= '\n') err
+        Left e -> warn $ show e
+  where
+    warn w = envPutLines env WARNING Nothing [label ++ "health-check-notify: " ++ prog ++ ": " ++ w]
 
 -- | Whether a TCP connection to the address can be made in time.
 reachable :: HealthCheckConf -> IP -> IO Bool
