@@ -67,13 +67,7 @@ rootServers =
             , rdata = rd
             }
 
--- | Reading a hints file.
---
---   A hints file writes the names of the root servers in upper case,
---   as the published one does, and what comes back is the same names
---   folded -- which is how a name is written whatever case it arrived
---   in.
---
+-- |
 -- >>> (ns, ad) <- getRootServers "root.hints.test"
 -- >>> map ((,) <$> rrname <*> rdata) ns
 -- [(".",m.root-servers.net.)]
