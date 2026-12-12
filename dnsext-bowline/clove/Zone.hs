@@ -5,7 +5,6 @@
 module Zone (
     newZones,
     updateZone,
-    updateMeta,
     findZoneAlist,
     findZoneFor,
     toZoneAlist,
@@ -15,7 +14,6 @@ module Zone (
 import Control.Concurrent.STM
 import qualified Control.Exception as E
 import Control.Monad (unless, when)
-import qualified Data.ByteString as BS
 import Data.Function (on)
 import Data.IORef
 import Data.IP
@@ -42,9 +40,8 @@ import Algo
 import qualified Axfr
 import Config
 import Exception
-import GeoIP (countryRanges)
+import Gslb
 import KeyFile
-import Meta
 import Net (unmapRange)
 import Serial
 import Site
@@ -97,18 +94,7 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     -- configuration is fatal instead of being degraded into "unsigned".
     msigning <- withZoneName $ readSigning zcheck env zone zoneconf
     spoof <- withZoneName $ readSpoof zcheck zoneconf
-    GslbFile regions method geoip ecs sites <-
-        if null cnf_gslb_file then pure (GslbFile [] ByAxfr "" False []) else withZoneName $ loadSites zone cnf_gslb_file
-    ranges <- if null geoip then pure ([], []) else withZoneName $ regionRanges env geoip regions
-    when ecs $ mapM_ (\w -> envPutLines env WARNING Nothing [zoneLabel zone ++ w]) $ typesByRegion sites
-    regionKeys <-
-        withZoneName $
-            mapM (\r -> maybe (pure Nothing) (namedKey keys ("region " ++ regionName r ++ ": key") . toRepresentation) $ regionKey r) regions
-    -- Only a signed zone has a serial of its own to move (design/GSLB.md).
-    when (not (null cnf_gslb_file) && not cnf_signing) $
-        withZoneName $
-            E.ioError $
-                E.userError "gslb-file: only for a zone with signing: yes"
+    gslb <- withZoneName $ loadGslb env (namedKey keys) zone cnf_gslb_file cnf_signing
     notifyKey <- withZoneName $ namedKey keys "notify-key" cnf_notify_key
     -- Each switch gates its key as it does its address list below.
     allowNotifyKey <- gated cnf_allow_notify <$> withZoneName (namedKey keys "allow-notify-key" cnf_allow_notify_key)
@@ -160,7 +146,7 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneDB = emptyDB
             , zoneBatches = batches
             , zoneRRs = []
-            , zoneGslb = Gslb sites method [(regionName r, k) | (r, k) <- zip regions regionKeys] ranges ecs
+            , zoneGslb = gslb
             , zoneVersions = noVersions
             , zoneChecked = []
             , zoneMeta = noMetaState
@@ -198,20 +184,6 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     withZoneName action =
         action `E.catchIOError` \e ->
             E.ioError $ E.ioeSetErrorString e (zoneLabel zone ++ E.ioeGetErrorString e)
-
--- | The networks of each region, from the countries the regions are
---   given by.  A country with no network is worth a word: it is likely
---   a typing mistake.
-regionRanges :: Env -> FilePath -> [Region] -> IO ([(AddrRange IPv4, String)], [(AddrRange IPv6, String)])
-regionRanges env file regions = do
-    db <- BS.readFile file
-    (r4, r6) <- either (E.ioError . E.userError . ((file ++ ": ") ++)) pure $ countryRanges (map fst countryRegion) db
-    let found = nub $ map snd r4 ++ map snd r6
-    mapM_ (\c -> envPutLines env WARNING Nothing [file ++ ": no network in the country " ++ c]) $ map fst countryRegion \\ found
-    let named = mapMaybe (\(n, c) -> (,) n <$> Data.List.lookup c countryRegion)
-    pure (named r4, named r6)
-  where
-    countryRegion = [(c, regionName r) | r <- regions, c <- regionCountries r]
 
 -- | Finding the key a setting names.  Naming one which is not in the
 --   key file is a mistake worth stopping for: the alternative is a zone
@@ -321,46 +293,6 @@ updateZone env rolled zoneref = do
 
 currentTime :: IO EpochTime
 currentTime = fromIntegral . fromEnum <$> epochTime
-
--- | A secondary asking its source for the meta zone of the zone, after
---   each new serial of the zone and after a notify for the meta zone
---   (design/GSLB.md).  One which is refused answers from the zone alone.
-updateMeta :: Env -> IORef Zone -> IO ()
-updateMeta env zoneref = do
-    z <- readIORef zoneref
-    let ms = zoneMeta z
-        serial = soa_serial $ dbRD_SOA $ zoneDB z
-        upstream = case zoneSource z of
-            FromUpstream4 ip4 port -> Just (IPv4 ip4, port)
-            FromUpstream6 ip6 port -> Just (IPv6 ip6, port)
-            FromFile _ -> Nothing
-    case (zoneSigning z, upstream) of
-        (Just _, _) -> when (metaWanted ms) $ do
-            say WARNING z "signing: yes, so the meta zone is not used"
-            store $ \x -> x{metaWanted = False}
-        (Nothing, Just (ip, port))
-            | zoneReady z && (metaWanted ms || metaTried ms /= Just serial) -> do
-                er <- trySync $ Axfr.axfrQuery env (zoneSourceKey z) ip port $ metaName $ zoneName z
-                fresh <- case either (Left . show) readMeta er of
-                    Right m
-                        | metaSerial m == serial -> do
-                            when (isNothing $ metaCurrent ms) $ say NOTICE z "the meta zone is in use"
-                            pure $ Just m
-                        | otherwise -> do
-                            say DEBUG z $ "the meta zone has the serial " ++ show (metaSerial m) ++ ", not " ++ show serial
-                            pure Nothing
-                    Left e -> do
-                        -- Once, rather than after every serial of a
-                        -- source which is not a clove-axfr primary.
-                        when (isJust (metaCurrent ms) || isNothing (metaTried ms)) $
-                            say NOTICE z $
-                                "no meta zone, so answered from the zone alone: " ++ e
-                        pure Nothing
-                store $ const $ MetaState fresh False (Just serial)
-        _ -> pure ()
-  where
-    store f = atomicModifyIORef' zoneref $ \x -> (x{zoneMeta = f $ zoneMeta x}, ())
-    say lvl z msg = envPutLines env lvl Nothing [zoneLabel (zoneName z) ++ msg]
 
 ----------------------------------------------------------------
 
@@ -555,30 +487,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         db <- build sites
         -- Every version has the serial of the default one.
         rdbs <- mapM (\r -> (\d b -> (r, (d, b))) <$> build (inRegion r sites) <*> newIORef Nothing) regions
-        -- The meta zone has the serial of the zone (design/GSLB.md).
-        mdb <-
-            if gslbMethod (zoneGslb z) /= CloveAxfr
-                then pure Nothing
-                else do
-                    ms <-
-                        sequence
-                            [ MetaSite r name (siteName s) (siteWeight s) . concatMap (getRRs True) <$> signZone True set
-                            | r <- "" : regions
-                            , (name, t) <- inRegion r sites
-                            , (s, ips) <- candidates status rrs name t
-                            , typ <- [A, AAAA]
-                            , let set = [x | x <- rrs, rrname x == name, rrtype x == typ, maybe False (`elem` ips) $ addrOf x]
-                            , not $ null set
-                            ]
-                    let ds =
-                            [ MetaDenial r name $ denialOf d name
-                            | (r, d) <- ("", db) : [(r, d) | (r, (d, _)) <- rdbs]
-                            , (name, _) <- sites
-                            ]
-                        (r4, r6) = gslbRanges $ zoneGslb z
-                        meta = Meta (soa_serial soa) ms ds (fromList r4) (fromList r6) (gslbECS $ zoneGslb z)
-                    mdb <- makeDBforSecondary Unchecked (metaName zone) $ metaRecords zone soarr meta
-                    Just . (,) mdb <$> newIORef Nothing
+        mdb <- metaVersion z signZone status rrs soarr db rdbs
         -- Stored only after the zone has been built successfully so
         -- that a failure does not inflate the serial.
         saveSerial zoneDir $ soa_serial soa
