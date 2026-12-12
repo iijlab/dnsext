@@ -7,7 +7,7 @@
 - [ZONE.md](ZONE.md)：ゾーンの読み込みと更新
 - [SERIAL.md](SERIAL.md)：シリアルと署名
 - [ZSK.md](ZSK.md)：ZSK のロールオーバー
-- [KSK.md](KSK.md)：KSK の設計と、ロールオーバーの手順
+- [KSK.md](KSK.md)：KSK のロールオーバー
 - [ACCESS.md](ACCESS.md)：アクセス制御と TSIG
 - [LIMITS.md](LIMITS.md)：資源の上限
 - [INSECURE.md](INSECURE.md)：`--insecure` と `spoof-*`
