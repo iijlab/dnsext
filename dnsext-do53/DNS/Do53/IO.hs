@@ -75,6 +75,12 @@ makeAddrInfo a p =
 -- is only safe where nothing else is coming: for a connection which
 -- carries more than one message, use 'makeRecvVC' and keep the reader
 -- it gives.
+--
+-- >>> :seti -XOverloadedStrings
+-- >>> import Data.IORef
+-- >>> ref <- newIORef (["\x00\x0a", "abcd"] :: [BS])
+-- >>> E.try (recvVC 65535 $ atomicModifyIORef' ref $ \xs -> case xs of { [] -> ([], ""); b : bs -> (bs, b) }) :: IO (Either DNSError BS)
+-- Left (DecodeError "message length is not enough")
 recvVC :: VCLimit -> IO BS -> IO BS
 recvVC lim rcv = do
     recvN <- makeRecvN "" rcv
@@ -104,7 +110,7 @@ recvVCwith lim recvN = do
                     ++ show lim
                     ++ ") "
     bs <- recvN len
-    if BS.null bs
+    if BS.null bs || BS.length bs /= len
         then E.throwIO $ DecodeError "message length is not enough"
         else return bs
 
