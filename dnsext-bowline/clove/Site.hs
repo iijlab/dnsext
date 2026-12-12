@@ -25,7 +25,7 @@ import Data.IORef
 import Data.IP
 import Data.List (nub, sort, (\\))
 import Network.Socket (PortNumber)
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, executable, getPermissions)
 import qualified System.IO.Error as E
 import Text.Read (readMaybe)
 
@@ -41,7 +41,7 @@ import Config (checkRepeated, checkUnknown, getting)
 -- >>> import DNS.Types
 -- >>> let a n i = ResourceRecord n A IN 60 (rd_a i)
 -- >>> let aaaa n i = ResourceRecord n AAAA IN 60 (rd_aaaa i)
--- >>> let hc = HealthCheckConf 80 10 5 3 3
+-- >>> let hc = HealthCheckConf 80 10 5 3 3 ""
 -- >>> let tokyo = Site "tokyo" ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]
 -- >>> let osaka = Site "osaka" ["198.51.100.1", "198.51.100.2"]
 -- >>> let sorry = Site "sorry" ["203.0.113.1"]
@@ -81,6 +81,8 @@ data HealthCheckConf = HealthCheckConf
     -- ^ Failures in a row which take an address down
     , healthCheckUp :: Int
     -- ^ Successes in a row which bring it back
+    , healthCheckNotify :: FilePath
+    -- ^ The program told of each change, none if empty
     }
     deriving (Eq, Ord, Show)
 
@@ -123,6 +125,9 @@ noStatus = Status [] []
 -- >>> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-interval", CV_Int 0)]
 -- *** Exception: user error (www.example.: health-check-interval: not positive)
 -- ...
+-- >>> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-notify", s "/nonexistent")]
+-- *** Exception: user error (www.example.: health-check-notify: not an executable file: /nonexistent)
+-- ...
 makeSites :: Domain -> [Conf] -> IO Sites
 makeSites zone conf = do
     unless (null before) $ failure $ "settings before the first site or target: " ++ unwords (map fst before)
@@ -163,6 +168,7 @@ makeSites zone conf = do
         tout <- getting ref c "health-check-timeout" id 5
         down <- getting ref c "health-check-down" id 3
         up <- getting ref c "health-check-up" id 3
+        notify <- getting ref c "health-check-notify" id ""
         checkUnknown (d ++ ": ") ref c
         checkRepeated (d ++ ": ") c
         let dom = fromRepresentation d
@@ -176,7 +182,11 @@ makeSites zone conf = do
         mapM_
             (\(k, v) -> when (v <= (0 :: Int)) $ here $ k ++ ": not positive")
             [("health-check-interval", interval), ("health-check-timeout", tout), ("health-check-down", down), ("health-check-up", up)]
-        pure (dom, Target fo' last' $ HealthCheckConf port interval tout down up)
+        unless (null notify) $ do
+            ok <- doesFileExist notify
+            exe <- if ok then executable <$> getPermissions notify else pure False
+            unless exe $ here $ "health-check-notify: not an executable file: " ++ notify
+        pure (dom, Target fo' last' $ HealthCheckConf port interval tout down up notify)
 
 failure :: String -> IO a
 failure = E.ioError . E.userError
