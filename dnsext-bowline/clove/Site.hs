@@ -18,6 +18,7 @@ module Site (
     unusedInSites,
 ) where
 
+import Control.Applicative ((<|>))
 import qualified Control.Exception as E
 import Control.Monad (unless, when)
 import Data.IORef
@@ -29,6 +30,8 @@ import qualified System.IO.Error as E
 import Text.Read (readMaybe)
 
 import DNS.Config
+import DNS.SVCB (SvcParamKey (..), https_params, https_target, lookupSvcParam, svcb_params, svcb_target)
+import qualified DNS.SVCB as SVCB
 import DNS.Types
 
 import Config (checkRepeated, checkUnknown, getting)
@@ -261,13 +264,33 @@ monitored sites rrs =
         , ip `elem` addrsOf rrs name A ++ addrsOf rrs name AAAA
         ]
 
--- | What in the sites does not fit the zone.
+-- | What in the sites does not fit the zone, and the address hints
+--   for the targets in the zone (RFC 9460 Sec 7.3).
 --
 -- >>> unusedInSites sites (a "www.example." "192.0.2.9" : take 3 rrs ++ [aaaa "www.example." "2001:db8::1"])
 -- ["www.example.: 192.0.2.9 is in no site","www.example.: osaka has 198.51.100.1, not in the zone","www.example.: osaka has 198.51.100.2, not in the zone","www.example.: sorry has 203.0.113.1, not in the zone","www.example.: the final site has no address in the zone"]
+-- >>> let hint4 = SVCB.toSvcParams [(SPK_IPv4Hint, SVCB.spv_ipv4hint ["192.0.2.1"])]
+-- >>> let hint6 = SVCB.toSvcParams [(SPK_IPv6Hint, SVCB.spv_ipv6hint ["2001:db8::1"])]
+-- >>> unusedInSites sites (rrs ++ [ResourceRecord "www.example." SVCB.HTTPS IN 60 (SVCB.rd_https 1 "." hint4), ResourceRecord "shop.example." SVCB.HTTPS IN 60 (SVCB.rd_svcb 1 "www.example." hint6), ResourceRecord "api.example." SVCB.SVCB IN 60 (SVCB.rd_svcb 1 "www.example." hint4), ResourceRecord "mail.example." SVCB.HTTPS IN 60 (SVCB.rd_https 1 "." hint4)])
+-- ["www.example.: www.example. HTTPS has ipv4hint","www.example.: shop.example. HTTPS has ipv6hint","www.example.: api.example. SVCB has ipv4hint"]
 unusedInSites :: Sites -> [ResourceRecord] -> [String]
-unusedInSites sites rrs = concatMap unused sites
+unusedInSites sites rrs = concatMap (\st -> unused st ++ hints st) sites
   where
+    hints (name, _) =
+        [ toRepresentation name ++ ": " ++ toRepresentation (rrname r) ++ " " ++ typ ++ " has " ++ k
+        | r <- rrs
+        , Just (typ, tn, ps) <- [svcbOf r]
+        , (if tn == "." then rrname r else tn) == name
+        , (key, k) <- [(SPK_IPv4Hint, "ipv4hint"), (SPK_IPv6Hint, "ipv6hint")]
+        , Just _ <- [lookupSvcParam key ps]
+        ]
+    svcbOf r
+        | rrtype r == SVCB.HTTPS = (,,) "HTTPS" <$> target r <*> params r
+        | rrtype r == SVCB.SVCB = (,,) "SVCB" <$> target r <*> params r
+        | otherwise = Nothing
+    -- A zone file gives the data of HTTPS in the shape of SVCB.
+    target r = (https_target <$> fromRData (rdata r)) <|> (svcb_target <$> fromRData (rdata r))
+    params r = (https_params <$> fromRData (rdata r)) <|> (svcb_params <$> fromRData (rdata r))
     unused (name, t)
         | null ips = [n ++ "has no A or AAAA"]
         | otherwise =
