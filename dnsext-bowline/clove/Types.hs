@@ -17,7 +17,7 @@ import DNS.TSIG (TSIGKey)
 import DNS.Types
 import DNS.Types.Time (EpochTime)
 
-import Site (Sites, Status)
+import Site (HealthCheckConf, Sites, Status)
 
 ----------------------------------------------------------------
 
@@ -108,6 +108,8 @@ data Zone = Zone
     -- ^ Records last obtained from the source, kept so that the zone
     --   can be signed again without transferring it again.
     , zoneSites :: Sites
+    , zoneChecked :: [(HealthCheckConf, IP)]
+    -- ^ The addresses the checks found down, with how they were checked
     , zoneStatus :: Status
     -- ^ What the zone was last signed with
     , zoneReady :: Bool
