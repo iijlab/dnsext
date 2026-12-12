@@ -119,6 +119,8 @@ data Zone = Zone
     , zoneMetaDB :: Maybe (DB, IORef (Maybe [[ResourceRecord]]))
     -- ^ The meta zone a primary with @transfer: clove-axfr@
     --   transfers, in the shape of 'zoneDB' and 'zoneBatches'
+    , zoneRanges :: ([(AddrRange IPv4, String)], [(AddrRange IPv6, String)])
+    -- ^ The networks of each region, read from @geoip-file@
     , zoneMeta :: Maybe Meta
     -- ^ The meta zone a secondary chooses answers from
     , zoneMetaWanted :: Bool
