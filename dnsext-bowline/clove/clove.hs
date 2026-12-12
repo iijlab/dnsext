@@ -487,5 +487,10 @@ notifyWithZone env zoneref = do
     -- The name comes from the configuration, not from the database: the
     -- empty database of a zone which failed to load carries the root as
     -- its apex, and we would be notifying our secondaries about ".".
+    -- One for each version, signed with the key it is chosen by.
     when zoneReady $
-        mapM_ (\ip -> notify env zoneNotifyKey zoneName ip zoneNotifyPort) zoneNotifyAddrs
+        sequence_
+            [ notify env key zoneName ip zoneNotifyPort
+            | key <- zoneNotifyKey : map (Just . snd) zoneRegions
+            , ip <- zoneNotifyAddrs
+            ]

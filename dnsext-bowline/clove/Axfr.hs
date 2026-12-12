@@ -74,6 +74,8 @@ tcpAllowAXFR sa sender msg zoneAlist = case List.lookup dom zoneAlist of -- exac
         if not (zoneReady zone)
             then return TransferRefused
             else return $ case zoneTransferKey zone of
+                _
+                    | regional zone, zoneAllowTransfer zone, unlisted zone || byAddress zone -> TransferOk $ versionFor sender zone
                 -- With addresses listed as well, both have to hold.
                 Just key
                     | senderKey sender == Just key, unlisted zone || byAddress zone -> TransferOk zone
@@ -83,6 +85,8 @@ tcpAllowAXFR sa sender msg zoneAlist = case List.lookup dom zoneAlist of -- exac
                     | otherwise -> TransferRefused
   where
     dom = qname $ question msg
+    -- A region's key is granted that region's version (design/GSLB.md).
+    regional zone = any ((== senderKey sender) . Just . snd) $ zoneRegions zone
     unlisted zone = null (T.toList $ zoneAllowTransfer4 zone) && null (T.toList $ zoneAllowTransfer6 zone)
     -- A route table is asked for one family or the other, so which
     -- one the peer is has to be decided first, and an IPv4 peer seen

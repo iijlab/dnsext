@@ -104,10 +104,15 @@ data Zone = Zone
     --   the same for every peer, so it is kept.  A new one of these is
     --   made wherever 'zoneDB' is, and never anywhere else, so the two
     --   cannot come apart.
+    , zoneRegionDBs :: [(String, (DB, IORef (Maybe [[ResourceRecord]])))]
+    -- ^ The version of each region, in the shape of 'zoneDB' and
+    --   'zoneBatches' (design/GSLB.md)
     , zoneRRs :: [ResourceRecord]
     -- ^ Records last obtained from the source, kept so that the zone
     --   can be signed again without transferring it again.
     , zoneSites :: Sites
+    , zoneRegions :: [(String, TSIGKey)]
+    -- ^ Each region, with the key its version is chosen by
     , zoneChecked :: [(HealthCheckConf, IP)]
     -- ^ The addresses the checks found down, with how they were checked
     , zoneStatus :: Status
@@ -136,6 +141,7 @@ data Zone = Zone
     -- ^ Key a transfer must be signed with.  When there is one, the
     --   addresses below are not consulted: holding the key is what
     --   grants the transfer.
+    , zoneAllowTransfer :: Bool
     , zoneAllowTransfer4 :: IPRTable IPv4 Bool
     , zoneAllowTransfer6 :: IPRTable IPv6 Bool
     , zoneTimeoutWait :: TimeoutWait
@@ -171,6 +177,15 @@ data Sender
     | -- | The key it was signed with, its MAC, which the answer has to
       --   be bound to, and the time it was checked at
       SignedWith TSIGKey Opaque EpochTime
+
+-- | The zone as the sender sees it: a region's version for a message
+--   signed with that region's key, and the default one otherwise.
+versionFor :: Sender -> Zone -> Zone
+versionFor sender z = case [r | (r, k) <- zoneRegions z, senderKey sender == Just k] of
+    r : _
+        | Just (db, batches) <- Prelude.lookup r (zoneRegionDBs z) ->
+            z{zoneDB = db, zoneBatches = batches}
+    _ -> z
 
 -- | The key a message was signed with, where it was signed at all.
 senderKey :: Sender -> Maybe TSIGKey
