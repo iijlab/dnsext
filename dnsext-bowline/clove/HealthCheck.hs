@@ -56,12 +56,12 @@ healthCheck :: Env -> IORef Zone -> IO ()
 healthCheck env zoneref = do
     z0 <- readIORef zoneref
     let label = zoneLabel $ zoneName z0
-        ccs = nub [targetHealthCheck t | (_, t) <- zoneSites z0]
+        ccs = nub [targetHealthCheck t | (_, t) <- gslbSites (zoneGslb z0)]
     mapConcurrently_ (\cc -> loopLogErrIn env WARNING label $ loop label cc M.empty) ccs
   where
     loop label cc healths = do
         z <- readIORef zoneref
-        let ips = [ip | (cc', ip) <- monitored (zoneSites z) (zoneRRs z), cc' == cc]
+        let ips = [ip | (cc', ip) <- monitored (gslbSites (zoneGslb z)) (zoneRRs z), cc' == cc]
         oks <- mapConcurrently (reachable cc) ips
         let healths' =
                 M.fromList
@@ -79,7 +79,7 @@ healthCheck env zoneref = do
                 (void . forkIO . notify env label (healthCheckNotify cc))
                 [ (toRepresentation name, ip, u)
                 | (ip, u) <- changed
-                , (name, t) <- zoneSites z
+                , (name, t) <- gslbSites (zoneGslb z)
                 , (cc, ip) `elem` monitored [(name, t)] (zoneRRs z)
                 ]
         moved <- atomicModifyIORef' zoneref $ \z' ->
