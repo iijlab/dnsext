@@ -26,7 +26,7 @@ module DNS.Iterative.Server.Pipeline (
     delVcPending,
     showVcPendings,
     nullVcPendings,
-    dequeueVcPendings,
+    enqueueUntilDone,
     checkReceived,
     controlledRecvVC,
     receiverVC,
@@ -516,7 +516,8 @@ senderVC
     -> (BS -> Peer -> IO ())
     -> IO FromX
     -> IO VcFinished
-senderVC name env vcs send fromX = loop `E.catch` onError
+senderVC name env vcs send fromX =
+    (loop `E.catch` onError) `E.finally` atomically (writeTVar (vcSenderDone_ vcs) True)
   where
     -- logging async exception intentionally, for not expected `cancel`
     -- SomeException: asynchronous exceptions are re-thrown
@@ -578,6 +579,8 @@ data VcSession =
     --   WITHOUT IO.
     , vcAllowInput_     :: STM VcAllowInput
     , vcWaitRead_       :: IO (STM VcWaitRead)
+    , vcSenderDone_     :: TVar Bool
+    -- ^ The sender has ended: responses for this session are dropped.
     }
 {- FOURMOLU_ENABLE -}
 
@@ -623,7 +626,8 @@ initVcSession' getWaitIn = do
     vcPendings  <- newTVarIO Set.empty
     let queueBound = 8 {- limit waiting area per session to constant size -}
     senderQ     <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue senderQ
+    senderDone  <- newTVarIO False
+    let toSender = enqueueUntilDone senderDone senderQ
         fromX = atomically $ readTBQueue senderQ
         inputThreshold = succ queueBound `quot` 2
         {- allow room for cacher loops and worker loops to write -}
@@ -636,6 +640,7 @@ initVcSession' getWaitIn = do
             , vcRespAvail_      = not <$> isEmptyTBQueue senderQ
             , vcAllowInput_     = allowInput
             , vcWaitRead_       = getWaitIn
+            , vcSenderDone_     = senderDone
             }
     pure (result, toSender, fromX, senderQ)
 {- FOURMOLU_ENABLE -}
@@ -661,15 +666,19 @@ nullVcPendings pendings = Set.null <$> atomically (readTVar pendings)
 resetVcTimer :: VcTimer -> IO ()
 resetVcTimer VcTimer{..} = updateTimeout vtManager_ vtKey_ vtMicrosec_
 
-dequeueVcPendings :: TVar VcPendings -> TBQueue ToSender -> IO ()
-dequeueVcPendings pendings senderQ = loop
-  where
-    loop = do
-        nn <- not . Set.null <$> atomically (readTVar pendings)
-        when nn $ do
-            Output _ VcPendingOp{..} _ <- atomically (readTBQueue senderQ)
-            vpDelete
-            when nn loop
+-- | A response is dropped once the sender has ended.
+--
+-- >>> done <- newTVarIO False
+-- >>> q <- newTBQueueIO 1 :: IO (TBQueue Char)
+-- >>> enqueueUntilDone done q 'a'
+-- >>> atomically $ writeTVar done True
+-- >>> import System.Timeout (timeout)
+-- >>> timeout 1000000 $ enqueueUntilDone done q 'b'
+-- Just ()
+-- >>> atomically $ flushTBQueue q
+-- "a"
+enqueueUntilDone :: TVar Bool -> TBQueue a -> a -> IO ()
+enqueueUntilDone senderDone q x = atomically $ writeTBQueue q x `orElse` (readTVar senderDone >>= check)
 
 waitVcInput :: VcSession -> IO Bool
 waitVcInput VcSession{..} = do
@@ -736,15 +745,18 @@ mkConnector = do
     (a, b, c, d, _, _) <- mkConnector'
     pure (a, b, c, d)
 
-mkConnector' :: IO (ToSender -> IO (), IO FromX, STM VcRespAvail, STM VcAllowInput, TBQueue ToSender, TVar VcPendings)
+-- | 'mkConnector' for DoH, with the session's pendings and the flag of its
+--   sender's end, after which responses are dropped.
+mkConnector' :: IO (ToSender -> IO (), IO FromX, STM VcRespAvail, STM VcAllowInput, TVar Bool, TVar VcPendings)
 mkConnector' = do
     let queueBound = 8 {- limit waiting area per session to constant size -}
         inputThreshold = succ queueBound `quot` 2
     qs <- newTBQueueIO queueBound
-    let toSender = atomically . writeTBQueue qs
+    senderDone <- newTVarIO False
+    let toSender = enqueueUntilDone senderDone qs
         fromX = atomically $ readTBQueue qs
     vcPendings <- newTVarIO Set.empty
-    return (toSender, fromX, not <$> isEmptyTBQueue qs, (<= inputThreshold) <$> lengthTBQueue qs, qs, vcPendings)
+    return (toSender, fromX, not <$> isEmptyTBQueue qs, (<= inputThreshold) <$> lengthTBQueue qs, senderDone, vcPendings)
 
 ----------------------------------------------------------------
 
