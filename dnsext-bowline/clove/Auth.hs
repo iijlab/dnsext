@@ -171,7 +171,7 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
                                                 transfer env proto seal zone sender sa query
                                             TransferRefused ->
                                                 sendReply sa $ seal $ refusal query
-                                    else response proto seal zoneAlist sa query dom
+                                    else response proto seal zoneAlist sa sender query dom
                             _ -> sendReply sa $ seal $ notImplemented query
 
 -- | FORMERR for a query whose QDCOUNT is not 1, made from its header
@@ -196,11 +196,11 @@ formErrByQDCOUNT bs
     flags1 = BS.index bs 2
     qdcount = fromIntegral (BS.index bs 4) * 256 + fromIntegral (BS.index bs 5) :: Int
 
-response :: Proto -> Seal -> ZoneAlist -> SockAddr -> DNSMessage -> Domain -> IO ()
-response Proto{..} seal zoneAlist sa query dom = case findZoneFor (qtype $ question query) dom zoneAlist of -- isSubDomainOf
+response :: Proto -> Seal -> ZoneAlist -> SockAddr -> Sender -> DNSMessage -> Domain -> IO ()
+response Proto{..} seal zoneAlist sa sender query dom = case findZoneFor (qtype $ question query) dom zoneAlist of -- isSubDomainOf
     Nothing -> sendReply sa $ seal $ refusal query
     Just (_, zoneref) -> do
-        zone <- readIORef zoneref
+        zone <- versionFor sender <$> readIORef zoneref
         -- A zone whose source could not be loaded holds the empty
         -- database, whose apex is the root, so every name in it would be
         -- answered with an authoritative NXDOMAIN and the placeholder

@@ -93,7 +93,9 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     -- configuration is fatal instead of being degraded into "unsigned".
     msigning <- withZoneName $ readSigning zcheck env zone zoneconf
     spoof <- withZoneName $ readSpoof zcheck zoneconf
-    sites <- if null cnf_gslb_file then pure [] else withZoneName $ loadSites zone cnf_gslb_file
+    (regions, sites) <- if null cnf_gslb_file then pure ([], []) else withZoneName $ loadSites zone cnf_gslb_file
+    regionKeys <-
+        withZoneName $ mapM (\r -> namedKey keys ("region " ++ regionName r ++ ": key") (toRepresentation $ regionKey r)) regions
     -- Only a signed zone has a serial of its own to move (design/GSLB.md).
     when (not (null cnf_gslb_file) && not cnf_signing) $
         withZoneName $
@@ -150,7 +152,9 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneDB = emptyDB
             , zoneBatches = batches
             , zoneRRs = []
+            , zoneRegionDBs = []
             , zoneSites = sites
+            , zoneRegions = [(regionName r, k) | (r, Just k) <- zip regions regionKeys]
             , zoneChecked = []
             , zoneStatus = noStatus
             , zoneReady = False
@@ -164,6 +168,7 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneAllowNotifyKey = allowNotifyKey
             , zoneSourceKey = sourceKey
             , zoneTransferKey = transferKey
+            , zoneAllowTransfer = cnf_allow_transfer
             , zoneAllowTransfer4 = t4
             , zoneAllowTransfer6 = t6
             , zoneName = zone
@@ -245,6 +250,7 @@ updateZone env rolled zoneref = do
                         { zoneReady = True
                         , zoneDB = loadedDB
                         , zoneBatches = loadedBatches
+                        , zoneRegionDBs = loadedRegionDBs
                         , zoneRRs = loadedRRs
                         , zoneStatus = loadedStatus
                         , zoneAnswered = now
@@ -260,6 +266,7 @@ updateZone env rolled zoneref = do
                         { zoneReady = ready
                         , zoneDB = loadedDB
                         , zoneBatches = loadedBatches
+                        , zoneRegionDBs = loadedRegionDBs
                         , zoneRRs = loadedRRs
                         , zoneStatus = loadedStatus
                         , zoneFailing = True
@@ -320,6 +327,7 @@ data Loaded = Loaded
     , loadedBatches :: IORef (Maybe [[ResourceRecord]])
     -- ^ Empty for a database just built, and the one the zone already
     --   has where the database is the one it already has.
+    , loadedRegionDBs :: [(String, (DB, IORef (Maybe [[ResourceRecord]])))]
     , loadedRRs :: [ResourceRecord]
     , loadedStatus :: Status
     , loadedAnswered :: Bool
@@ -341,11 +349,12 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     -- A database just built has nothing cut up yet.
     loadedWith db rrs answered status = do
         batches <- newIORef Nothing
-        return $ Loaded db batches rrs status answered
+        return $ Loaded db batches [] rrs status answered
 
     zone = zoneName z
     source = zoneSource z
     sites = zoneSites z
+    regions = map fst $ zoneRegions z
     oldRRs = zoneRRs z
     key = zoneSourceKey z
     zoneDir = zoneDirectory zone
@@ -367,8 +376,8 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
                 db <- makeDBforSecondary (zoneCheck z) zone rrs
                 saveSerial zoneDir $ soa_serial $ fst $ dbSOA db
                 loadedWith db rrs True noStatus
-            Unchanged -> return $ Loaded (zoneDB z) (zoneBatches z) oldRRs noStatus True
-            Unreachable -> return $ Loaded (zoneDB z) (zoneBatches z) oldRRs noStatus False
+            Unchanged -> return $ Loaded (zoneDB z) (zoneBatches z) [] oldRRs noStatus True
+            Unreachable -> return $ Loaded (zoneDB z) (zoneBatches z) [] oldRRs noStatus False
 
     -- What a signed zone owes each signed zone below it which clove
     -- also serves.  Without the DS the delegation is insecure, so the
@@ -415,7 +424,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         -- Signed again only for something new, a rollover or a change in
         -- what the sites serve, so that the serial moves exactly when the
         -- zone does (#312).
-        let served st = choose sites st oldRRs
+        let served st = [choose (inRegion r sites) st oldRRs | r <- "" : regions]
             moved = status /= zoneStatus z && served status /= served (zoneStatus z)
         case (got, rolled || moved) of
             (Unchanged, False) -> kept status True
@@ -445,7 +454,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     renewed (Transferred rrs) | rrs == oldRRs = Unchanged
     renewed got = got
 
-    kept status = return . Loaded (zoneDB z) (zoneBatches z) oldRRs status
+    kept status = return . Loaded (zoneDB z) (zoneBatches z) (zoneRegionDBs z) oldRRs status
 
     -- Falling back on the records obtained last time when the source
     -- has nothing new, or nothing to say at all.  The flag says whether
@@ -481,14 +490,17 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
             loadZSKInfo env fresh zoneDir zskKeyConfig
         signZone0 <- makeSigner zskKeyConfig keyInfoZSK1
         let signZone = maybe signZone0 (`inNameOf` signZone0) signingSigner
-        db <-
-            makeDBforPrimary (zoneCheck z) zone signingN3P signKey signZone $
-                soarr : choose sites status rrs ++ [dnskeyrr, dnskeyrr0, dnskeyrr1, dnskeyrr2]
+        let build ss =
+                makeDBforPrimary (zoneCheck z) zone signingN3P signKey signZone $
+                    soarr : choose ss status rrs ++ [dnskeyrr, dnskeyrr0, dnskeyrr1, dnskeyrr2]
+        db <- build sites
+        -- Every version has the serial of the default one.
+        rdbs <- mapM (\r -> (\d b -> (r, (d, b))) <$> build (inRegion r sites) <*> newIORef Nothing) regions
         -- Stored only after the zone has been built successfully so
         -- that a failure does not inflate the serial.
         saveSerial zoneDir $ soa_serial soa
         unless (byMySelf source) $ saveUpstreamSerial zoneDir $ soa_serial soa0
-        loadedWith db rrs0 answered status
+        (\l -> l{loadedRegionDBs = rdbs}) <$> loadedWith db rrs0 answered status
 
 -- | Refusing to sign a zone which is signed already.
 --

@@ -5,6 +5,7 @@
 module Site (
     Site (..),
     Target (..),
+    Region (..),
     HealthCheckConf (..),
     Sites,
     Mark (..),
@@ -14,6 +15,7 @@ module Site (
     loadSites,
     loadMarks,
     choose,
+    inRegion,
     monitored,
     unusedInSites,
 ) where
@@ -23,7 +25,8 @@ import qualified Control.Exception as E
 import Control.Monad (unless, when)
 import Data.IORef
 import Data.IP
-import Data.List (nub, sort, (\\))
+import Data.List (isPrefixOf, nub, sort, (\\))
+import Data.Maybe (fromMaybe)
 import Network.Socket (PortNumber)
 import System.Directory (doesFileExist, executable, getPermissions)
 import qualified System.IO.Error as E
@@ -45,7 +48,7 @@ import Config (checkRepeated, checkUnknown, getting)
 -- >>> let tokyo = Site "tokyo" ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]
 -- >>> let osaka = Site "osaka" ["198.51.100.1", "198.51.100.2"]
 -- >>> let sorry = Site "sorry" ["203.0.113.1"]
--- >>> let sites = [("www.example.", Target [tokyo, osaka] sorry hc)]
+-- >>> let sites = [("www.example.", Target [tokyo, osaka] sorry hc [])]
 -- >>> let rrs = [a "www.example." "192.0.2.1", a "www.example." "192.0.2.2", a "www.example." "192.0.2.3", a "www.example." "198.51.100.1", a "www.example." "198.51.100.2", a "www.example." "203.0.113.1", aaaa "www.example." "2001:db8::1"]
 -- >>> let served st = [show (rrtype r) ++ " " ++ maybe "" show (addrOf r) | r <- choose sites st rrs]
 -- >>> let checked ips = Status (sort [(hc, ip) | ip <- ips]) []
@@ -66,6 +69,16 @@ data Target = Target
     -- ^ In order of priority
     , targetFinalSite :: Site
     , targetHealthCheck :: HealthCheckConf
+    , targetRegions :: [(String, Target)]
+    -- ^ What each region is served in place of this, by @in-region@
+    }
+    deriving (Eq, Show)
+
+-- | A region, whose version of the zone is chosen by a TSIG key.
+data Region = Region
+    { regionName :: String
+    , regionKey :: Domain
+    -- ^ The name of a key in tsig-file
     }
     deriving (Eq, Show)
 
@@ -102,13 +115,13 @@ noStatus = Status [] []
 
 ----------------------------------------------------------------
 
--- | The sites and the targets served from them, from the file named by
---   @gslb-file@, which is in the shape of clove.conf: each @site@ or
---   @target@ begins a section.
+-- | The regions, and the sites and the targets served from them, from
+--   the file named by @gslb-file@, which is in the shape of clove.conf:
+--   each @region@, @site@ or @target@ begins a section.
 --
--- >>> (== sites) <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
+-- >>> (== sites) . snd <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
 -- True
--- >>> map (healthCheckPort . targetHealthCheck . snd) <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
+-- >>> map (healthCheckPort . targetHealthCheck . snd) . snd <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
 -- [443]
 -- >>> makeSites "example." [("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "tokyo")]
 -- *** Exception: user error (www.example.: no such site: tokyo)
@@ -128,23 +141,71 @@ noStatus = Status [] []
 -- >>> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-notify", s "/nonexistent")]
 -- *** Exception: user error (www.example.: health-check-notify: not an executable file: /nonexistent)
 -- ...
-makeSites :: Domain -> [Conf] -> IO Sites
+--
+-- A target with @in-region@ takes what it leaves out from the one without.
+--
+-- >>> let regional = [("region", s "us"), ("key", s "us.example."), ("site", s "tokyo"), ("addrs", s "192.0.2.1"), ("site", s "virginia"), ("addrs", s "198.51.100.1"), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "sorry")]
+-- >>> (rs, [(_, t)]) <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
+-- >>> rs
+-- [Region {regionName = "us", regionKey = "us.example."}]
+-- >>> [(r, map siteName $ targetFailover u, siteName $ targetFinalSite u) | (r, u) <- targetRegions t]
+-- [("us",["virginia","tokyo"],"sorry")]
+-- >>> makeSites "example." $ regional ++ [("target", s "www.example."), ("in-region", s "eu"), ("failover-groups", s "tokyo")]
+-- *** Exception: user error (www.example. in-region eu: no such region)
+-- ...
+-- >>> makeSites "example." $ regional ++ [("target", s "www.example."), ("in-region", s "us"), ("health-check-port", CV_Int 443)]
+-- *** Exception: user error (www.example. in-region us: only in the target without in-region: health-check-port)
+-- ...
+-- >>> makeSites "example." $ regional ++ [("target", s "ftp.example."), ("in-region", s "us"), ("failover-groups", s "tokyo")]
+-- *** Exception: user error (ftp.example. in-region us: no target without in-region)
+-- ...
+-- >>> makeSites "example." $ ("transfer", s "clove-specific") : regional
+-- *** Exception: user error (transfer: clove-specific is not supported yet)
+-- ...
+-- >>> makeSites "example." $ regional ++ [("region", s "eu"), ("key", s "us.example.")]
+-- *** Exception: user error (key given more than once: us.example.)
+-- ...
+makeSites :: Domain -> [Conf] -> IO ([Region], Sites)
 makeSites zone conf = do
-    unless (null before) $ failure $ "settings before the first site or target: " ++ unwords (map fst before)
+    ref0 <- newIORef []
+    transfer <- getting ref0 before "transfer" id "axfr"
+    checkUnknown "" ref0 before
+    checkRepeated "" before
+    case transfer :: String of
+        "axfr" -> pure ()
+        "clove-specific" -> failure "transfer: clove-specific is not supported yet"
+        _ -> failure $ "transfer: neither axfr nor clove-specific: " ++ transfer
+    regions <- mapM makeRegion [c | c@(("region", _) : _) <- sections]
+    dupl "region" $ map regionName regions
+    dupl "key" $ map (toRepresentation . regionKey) regions
     sites <- mapM makeSite [c | c@(("site", _) : _) <- sections]
     dupl "site" $ map siteName sites
-    targets <- mapM (makeTarget sites) [c | c@(("target", _) : _) <- sections]
-    dupl "target" $ map (toRepresentation . fst) targets
-    pure targets
+    let targetsOf regional = [c | c@(("target", _) : _) <- sections, regional == any ((== "in-region") . fst) c]
+    bases <- mapM (makeTarget sites regions []) $ targetsOf False
+    dupl "target" $ map (toRepresentation . fst3) bases
+    regionals <- mapM (makeTarget sites regions [(d, t) | (d, _, t) <- bases]) $ targetsOf True
+    dupl "target with in-region" [toRepresentation d ++ " " ++ r | (d, r, _) <- regionals]
+    pure (regions, [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases])
   where
     (before, rest0) = break begins conf
     sections = loop rest0
     loop [] = []
     loop (c : cs) = let (body, rest) = break begins cs in (c : body) : loop rest
-    begins (k, _) = k == "site" || k == "target"
+    begins (k, _) = k `elem` ["region", "site", "target"]
     dupl what xs = case nub (xs \\ nub xs) of
         [] -> pure ()
         ds -> failure $ what ++ " given more than once: " ++ unwords ds
+    fst3 (x, _, _) = x
+
+    makeRegion c = do
+        ref <- newIORef []
+        name <- getting ref c "region" id ""
+        key <- getting ref c "key" id ("" :: String)
+        checkUnknown (name ++ ": ") ref c
+        checkRepeated (name ++ ": ") c
+        when (null name) $ failure "region: no name"
+        when (null key) $ failure $ name ++ ": no key"
+        pure $ Region name $ fromRepresentation key
 
     makeSite c = do
         ref <- newIORef []
@@ -158,25 +219,38 @@ makeSites zone conf = do
         pure $ Site name ips
     address name w = maybe (failure $ name ++ ": not an address: " ++ w) pure $ readMaybe w
 
-    makeTarget sites c = do
+    -- With @in-region@, what is left out is taken from the base.
+    makeTarget sites regions bases c = do
         ref <- newIORef []
         d <- getting ref c "target" id ""
-        fo <- getting ref c "failover-groups" id []
-        lr <- getting ref c "final-site" id ""
+        rg <- getting ref c "in-region" id ""
+        let dom = fromRepresentation d
+            label = if null rg then d else d ++ " in-region " ++ rg
+            here = failure . ((label ++ ": ") ++)
+            find x = maybe (here $ "no such site: " ++ x) pure $ lookup x [(siteName st, st) | st <- sites]
+        unless (dom `isSubDomainOf` zone) $ here "not in the zone"
+        base <-
+            if null rg
+                then pure Nothing
+                else do
+                    unless (rg `elem` map regionName regions) $ here "no such region"
+                    case [k | (k, _) <- c, "health-check-" `isPrefixOf` k] of
+                        [] -> pure ()
+                        ks -> here $ "only in the target without in-region: " ++ unwords ks
+                    maybe (here "no target without in-region") (pure . Just) $ lookup dom bases
+        let inherit f x = maybe x f base
+        fo <- getting ref c "failover-groups" id $ inherit (map siteName . targetFailover) []
+        lr <- getting ref c "final-site" id $ inherit (siteName . targetFinalSite) ""
         port <- getting ref c "health-check-port" id 80
         interval <- getting ref c "health-check-interval" id 10
         tout <- getting ref c "health-check-timeout" id 5
         down <- getting ref c "health-check-down" id 3
         up <- getting ref c "health-check-up" id 3
         notify <- getting ref c "health-check-notify" id ""
-        checkUnknown (d ++ ": ") ref c
-        checkRepeated (d ++ ": ") c
-        let dom = fromRepresentation d
-            here = failure . ((d ++ ": ") ++)
-            find x = maybe (here $ "no such site: " ++ x) pure $ lookup x [(siteName st, st) | st <- sites]
-        unless (dom `isSubDomainOf` zone) $ here "not in the zone"
+        checkUnknown (label ++ ": ") ref c
+        checkRepeated (label ++ ": ") c
         fo' <- mapM find fo
-        dupl (d ++ ": failover-groups") fo
+        dupl (label ++ ": failover-groups") fo
         when (null lr) $ here "no final-site"
         last' <- find lr
         mapM_
@@ -186,14 +260,16 @@ makeSites zone conf = do
             ok <- doesFileExist notify
             exe <- if ok then executable <$> getPermissions notify else pure False
             unless exe $ here $ "health-check-notify: not an executable file: " ++ notify
-        pure (dom, Target fo' last' $ HealthCheckConf port interval tout down up notify)
+        let hc = maybe (HealthCheckConf port interval tout down up notify) targetHealthCheck base
+        pure (dom, rg, Target fo' last' hc [])
 
 failure :: String -> IO a
 failure = E.ioError . E.userError
 
--- | The sites of a zone, from the file named by @gslb-file@.
---   This function throws 'IOError', also when there is no such file.
-loadSites :: Domain -> FilePath -> IO Sites
+-- | The regions and the sites of a zone, from the file named by
+--   @gslb-file@.  This function throws 'IOError', also when there is no
+--   such file.
+loadSites :: Domain -> FilePath -> IO ([Region], Sites)
 loadSites zone file = do
     there <- doesFileExist file
     unless there $ failure $ "gslb-file: no such file: " ++ file
@@ -209,7 +285,7 @@ loadMarks sites file = do
     ls <- lines <$> readFile file `E.catch` absent
     nub . sort <$> mapM mark [w | l <- ls, w : _ <- [words $ takeWhile (/= '#') l]]
   where
-    names = [siteName s | (_, t) <- sites, s <- targetFinalSite t : targetFailover t]
+    names = [siteName s | (_, t) <- sites, u <- versions t, s <- targetFinalSite u : targetFailover u]
     mark w = case readMaybe w of
         Just ip -> pure $ MarkAddr ip
         Nothing
@@ -254,13 +330,28 @@ choose sites st rrs = filter keep rrs
         ofType s = filter (`elem` addrsOf rrs name typ) $ siteAddrs s
         alive s = any (isUp st t s) $ filter (`elem` addrsOf rrs name A ++ addrsOf rrs name AAAA) $ siteAddrs s
 
+-- | The sites as a region is served them.
+--
+-- >>> let virginia = Site "virginia" ["198.51.100.1"]
+-- >>> let rsites = [("www.example.", Target [tokyo, osaka] sorry hc [("us", Target [virginia] sorry hc [])])]
+-- >>> map (map siteName . targetFailover . snd) $ inRegion "us" rsites
+-- [["virginia"]]
+-- >>> map (map siteName . targetFailover . snd) $ inRegion "jp" rsites
+-- [["tokyo","osaka"]]
+inRegion :: String -> Sites -> Sites
+inRegion r sites = [(name, fromMaybe t $ lookup r $ targetRegions t) | (name, t) <- sites]
+
+-- | A target and what it is in each region.
+versions :: Target -> [Target]
+versions t = t : map snd (targetRegions t)
+
 isUp :: Status -> Target -> Site -> IP -> Bool
 isUp st t s ip
     | MarkSite (siteName s) `elem` statusDown st || MarkAddr ip `elem` statusDown st = False
     | otherwise = (targetHealthCheck t, ip) `notElem` statusChecked st
 
 -- | The addresses to check, with how: those of the zone in the sites
---   which targets fail over to.
+--   which targets fail over to, in any region.
 --
 -- >>> map snd $ monitored sites rrs
 -- [192.0.2.1,192.0.2.2,192.0.2.3,2001:db8::1,198.51.100.1,198.51.100.2]
@@ -269,7 +360,7 @@ monitored sites rrs =
     nub
         [ (targetHealthCheck t, ip)
         | (name, t) <- sites
-        , s <- targetFailover t
+        , s <- concatMap targetFailover $ versions t
         , ip <- siteAddrs s
         , ip `elem` addrsOf rrs name A ++ addrsOf rrs name AAAA
         ]
@@ -306,11 +397,12 @@ unusedInSites sites rrs = concatMap (\st -> unused st ++ hints st) sites
         | otherwise =
             [n ++ show ip ++ " is in no site" | ip <- ips, ip `notElem` concatMap siteAddrs ss]
                 ++ [n ++ siteName s ++ " has " ++ show ip ++ ", not in the zone" | s <- nub ss, ip <- siteAddrs s, ip `notElem` ips]
-                ++ [n ++ "the final site has no address in the zone" | all (`notElem` ips) $ siteAddrs $ targetFinalSite t]
+                ++ [n ++ "the final site has no address in the zone" | lr <- nub lrs, all (`notElem` ips) $ siteAddrs lr]
       where
         n = toRepresentation name ++ ": "
         ips = addrsOf rrs name A ++ addrsOf rrs name AAAA
-        ss = targetFailover t ++ [targetFinalSite t]
+        lrs = map targetFinalSite $ versions t
+        ss = concatMap targetFailover (versions t) ++ lrs
 
 addrsOf :: [ResourceRecord] -> Domain -> TYPE -> [IP]
 addrsOf rrs name typ = [ip | r <- rrs, rrname r == name, rrtype r == typ, Just ip <- [addrOf r]]
