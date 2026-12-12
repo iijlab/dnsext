@@ -23,6 +23,7 @@ module Site (
     inRegion,
     monitored,
     unusedInSites,
+    typesByRegion,
 ) where
 
 import Control.Applicative ((<|>))
@@ -30,7 +31,7 @@ import qualified Control.Exception as E
 import Control.Monad (unless, when)
 import Data.IORef
 import Data.IP
-import Data.List (isPrefixOf, nub, sort, (\\))
+import Data.List (intercalate, isPrefixOf, nub, sort, (\\))
 import Data.Maybe (fromMaybe)
 import Network.Socket (PortNumber)
 import System.Directory (doesFileExist, executable, getPermissions)
@@ -112,6 +113,8 @@ data Gslb = Gslb
     , gslbGeoIP :: FilePath
     -- ^ The MMDB file the regions of @transfer: clove-axfr@ are
     --   looked up in
+    , gslbECS :: Bool
+    -- ^ Whether the region is that of the client subnet (RFC 7871)
     , gslbSites :: Sites
     }
     deriving (Eq, Show)
@@ -181,7 +184,7 @@ noStatus = Status [] []
 -- A target with @in-region@ takes what it leaves out from the one without.
 --
 -- >>> let regional = [("site", s "tokyo"), ("addrs", s "192.0.2.1"), ("site", s "virginia"), ("addrs", s "198.51.100.1"), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("region", s "us"), ("key", s "us.example."), ("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "sorry")]
--- >>> Gslb rs _ _ [(_, t)] <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
+-- >>> Gslb rs _ _ _ [(_, t)] <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
 -- >>> rs
 -- [Region {regionName = "us", regionKey = Just "us.example.", regionCountries = []}]
 -- >>> [(r, map groupName $ targetFailover u, siteName $ targetFinalSite u) | (r, u) <- targetRegions t]
@@ -211,6 +214,11 @@ noStatus = Status [] []
 -- >>> makeSites "example." $ take 1 cs ++ drop 2 cs ++ [("region", s "jp"), ("country", s "JP")] ++ www'
 -- *** Exception: user error (geoip-file: none for the regions)
 -- ...
+-- >>> gslbECS <$> makeSites "example." (("ecs", CV_Bool True) : cs ++ www')
+-- True
+-- >>> makeSites "example." $ ("ecs", CV_Bool True) : drop 2 cs ++ www'
+-- *** Exception: user error (transfer: axfr has no ecs)
+-- ...
 -- >>> makeSites "example." $ cs ++ [("region", s "jp"), ("country", s "JP"), ("region", s "kr"), ("country", CV_Strings ["KR", "JP"])] ++ www'
 -- *** Exception: user error (country given more than once: JP)
 -- ...
@@ -226,7 +234,7 @@ noStatus = Status [] []
 --
 -- >>> let grouped = [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("group", s "tokyo"), ("site", s "tokyo1"), ("addrs", s "192.0.2.1"), ("weight", CV_Int 3)]
 -- >>> let www = [("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "sorry"]), ("final-site", s "sorry")]
--- >>> Gslb _ _ _ [(_, gt)] <- makeSites "example." $ grouped ++ www
+-- >>> Gslb _ _ _ _ [(_, gt)] <- makeSites "example." $ grouped ++ www
 -- >>> [(groupName g, [(siteName x, siteWeight x) | x <- groupSites g]) | g <- targetFailover gt]
 -- [("tokyo",[("tokyo1",3)]),("sorry",[("sorry",1)])]
 -- >>> makeSites "example." $ grouped ++ [("site", s "tokyo2"), ("addrs", s "192.0.2.2")] ++ www
@@ -258,6 +266,7 @@ makeSites zone conf = do
     ref0 <- newIORef []
     transfer <- getting ref0 before "transfer" id "axfr"
     geoip <- getting ref0 before "geoip-file" id ""
+    ecs <- getting ref0 before "ecs" id False
     checkUnknown "" ref0 before
     checkRepeated "" before
     method <- case transfer :: String of
@@ -269,7 +278,9 @@ makeSites zone conf = do
     dupl "key" [toRepresentation k | Just k <- map regionKey regions]
     dupl "country" $ concatMap regionCountries regions
     case method of
-        ByAxfr -> unless (null geoip) $ failure "transfer: axfr has no geoip-file"
+        ByAxfr -> do
+            unless (null geoip) $ failure "transfer: axfr has no geoip-file"
+            when ecs $ failure "transfer: axfr has no ecs"
         CloveAxfr -> when (null geoip && not (null regions)) $ failure "geoip-file: none for the regions"
     placed <- place Nothing False sections
     sites <- mapM makeSite [(g, c) | Right (g, c) <- placed]
@@ -288,7 +299,7 @@ makeSites zone conf = do
     dupl "target" $ map (toRepresentation . fst3) bases
     regionals <- mapM (makeTarget method env regions [(d, t) | (d, _, t) <- bases]) $ targetsOf True
     dupl "target with in-region" [toRepresentation d ++ " " ++ r | (d, r, _) <- regionals]
-    pure $ Gslb regions method geoip [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases]
+    pure $ Gslb regions method geoip ecs [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases]
   where
     (before, rest0) = break begins conf
     sections = loop rest0
@@ -508,6 +519,29 @@ candidates st rrs name t = case filter alive $ targetFailover t of
 -- [["tokyo","osaka"]]
 inRegion :: String -> Sites -> Sites
 inRegion r sites = [(name, fromMaybe t $ lookup r $ targetRegions t) | (name, t) <- sites]
+
+-- | The targets whose regions serve different types from their first
+--   groups: with ECS, a negative answer for one region reaches the
+--   others (design/GSLB.md).
+--
+-- >>> let virginia = Site "virginia" ["198.51.100.1"] 1
+-- >>> typesByRegion [("www.example.", Target [alone tokyo] sorry hc [("us", Target [alone virginia] sorry hc [])])]
+-- ["www.example.: the regions serve different types: A AAAA in the default region, A in us"]
+-- >>> typesByRegion [("www.example.", Target [alone tokyo] sorry hc [("us", Target [alone tokyo] sorry hc [])])]
+-- []
+typesByRegion :: Sites -> [String]
+typesByRegion sites =
+    [ toRepresentation name ++ ": the regions serve different types: " ++ intercalate ", " [unwords ts ++ " in " ++ r | (r, ts) <- typed]
+    | (name, t) <- sites
+    , let typed = [("the default region", types t)] ++ [(r, types t') | (r, t') <- targetRegions t]
+    , length (nub $ map snd typed) > 1
+    ]
+  where
+    types t = case targetFailover t of
+        g : _ -> [n | (n, isType) <- [("A", isV4), ("AAAA", not . isV4)], any isType $ concatMap siteAddrs $ groupSites g]
+        [] -> []
+    isV4 IPv4{} = True
+    isV4 _ = False
 
 -- | A target and what it is in each region.
 versions :: Target -> [Target]
