@@ -97,9 +97,10 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     -- configuration is fatal instead of being degraded into "unsigned".
     msigning <- withZoneName $ readSigning zcheck env zone zoneconf
     spoof <- withZoneName $ readSpoof zcheck zoneconf
-    Gslb regions method geoip sites <-
-        if null cnf_gslb_file then pure (Gslb [] ByAxfr "" []) else withZoneName $ loadSites zone cnf_gslb_file
+    Gslb regions method geoip ecs sites <-
+        if null cnf_gslb_file then pure (Gslb [] ByAxfr "" False []) else withZoneName $ loadSites zone cnf_gslb_file
     ranges <- if null geoip then pure ([], []) else withZoneName $ regionRanges env geoip regions
+    when ecs $ mapM_ (\w -> envPutLines env WARNING Nothing [zoneLabel zone ++ w]) $ typesByRegion sites
     regionKeys <-
         withZoneName $
             mapM (\r -> maybe (pure Nothing) (namedKey keys ("region " ++ regionName r ++ ": key") . toRepresentation) $ regionKey r) regions
@@ -165,6 +166,7 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneRegions = [(regionName r, k) | (r, k) <- zip regions regionKeys]
             , zoneMetaDB = Nothing
             , zoneRanges = ranges
+            , zoneECS = ecs
             , zoneMeta = Nothing
             , zoneMetaWanted = False
             , zoneMetaTried = Nothing
@@ -586,7 +588,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
                             , (name, _) <- sites
                             ]
                         (r4, r6) = zoneRanges z
-                        meta = Meta (soa_serial soa) ms ds (fromList r4) (fromList r6)
+                        meta = Meta (soa_serial soa) ms ds (fromList r4) (fromList r6) (zoneECS z)
                     mdb <- makeDBforSecondary Unchecked (metaName zone) $ metaRecords zone soarr meta
                     Just . (,) mdb <$> newIORef Nothing
         -- Stored only after the zone has been built successfully so

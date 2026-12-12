@@ -120,6 +120,8 @@ data Zone = Zone
     -- ^ The meta zone a primary with @transfer: clove-axfr@
     --   transfers, in the shape of 'zoneDB' and 'zoneBatches'
     , zoneRanges :: ([(AddrRange IPv4, String)], [(AddrRange IPv6, String)])
+    , zoneECS :: Bool
+    -- ^ Whether the meta zone says to use the client subnet
     -- ^ The networks of each region, read from @geoip-file@
     , zoneMeta :: Maybe Meta
     -- ^ The meta zone a secondary chooses answers from

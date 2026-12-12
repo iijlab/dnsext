@@ -23,7 +23,7 @@ import Axfr
 import DNS.TSIG
 import DNS.Types.Time (EpochTime)
 import Exception
-import Meta (answerFromMeta, metaOf, metaSerial, regionOf)
+import Meta (answerWithMeta, metaOf, metaSerial)
 import TSIGKeys
 import Types
 import Zone
@@ -157,8 +157,7 @@ response Proto{..} seal zoneAlist sa sender query dom = case findZoneFor (qtype 
                 mreply <- case zoneMeta zone of
                     Just meta
                         | metaSerial meta == soa_serial (dbRD_SOA $ zoneDB zone) ->
-                            let region = maybe "" (regionOf meta . fst) $ fromSockAddr sa
-                             in answerFromMeta meta region (zoneDB zone) query $ \n -> randomRIO (0, n - 1)
+                            answerWithMeta meta (fst <$> fromSockAddr sa) (zoneDB zone) query $ \n -> randomRIO (0, n - 1)
                     _ -> pure Nothing
                 let reply = maybe (getAnswer (zoneDB zone) query) id mreply
                 sendReply sa $ seal $ spoofed (zoneSpoof zone) reply
