@@ -159,6 +159,7 @@ executable clove
                       Exception
                       HealthCheck
                       KeyFile
+                      Meta
                       Net
                       Notify
                       Serial
@@ -202,6 +203,7 @@ executable clove
         filepath,
         network,
         process,
+        random,
         -- dnsext packages
         dnsext-auth,
         dnsext-dnssec,

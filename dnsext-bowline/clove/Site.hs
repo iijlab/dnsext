@@ -7,6 +7,7 @@ module Site (
     Group (..),
     Target (..),
     Region (..),
+    Method (..),
     HealthCheckConf (..),
     Sites,
     Mark (..),
@@ -16,6 +17,8 @@ module Site (
     loadSites,
     loadMarks,
     choose,
+    addrOf,
+    candidates,
     inRegion,
     monitored,
     unusedInSites,
@@ -86,13 +89,20 @@ data Target = Target
     }
     deriving (Eq, Show)
 
--- | A region, whose version of the zone is chosen by a TSIG key.
+-- | A region, whose version of the zone is chosen by a TSIG key with
+--   @transfer: axfr@, and by the countries of the client with
+--   @transfer: clove-axfr@.
 data Region = Region
     { regionName :: String
-    , regionKey :: Domain
+    , regionKey :: Maybe Domain
     -- ^ The name of a key in tsig-file
+    , regionCountries :: [String]
+    -- ^ ISO 3166-1 alpha-2 codes
     }
     deriving (Eq, Show)
+
+-- | How the zone reaches the secondaries (design/GSLB.md).
+data Method = ByAxfr | CloveAxfr deriving (Eq, Show)
 
 type Sites = [(Domain, Target)]
 
@@ -133,9 +143,9 @@ noStatus = Status [] []
 --   The sites after a @group@ are in it, up to the next @group@,
 --   @region@ or @target@.
 --
--- >>> (== sites) . snd <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
+-- >>> (\(_, _, x) -> x == sites) <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
 -- True
--- >>> map (healthCheckPort . targetHealthCheck . snd) . snd <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
+-- >>> (\(_, _, x) -> map (healthCheckPort . targetHealthCheck . snd) x) <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
 -- [443]
 -- >>> makeSites "example." [("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "tokyo")]
 -- *** Exception: user error (www.example.: no such group or site: tokyo)
@@ -159,9 +169,9 @@ noStatus = Status [] []
 -- A target with @in-region@ takes what it leaves out from the one without.
 --
 -- >>> let regional = [("site", s "tokyo"), ("addrs", s "192.0.2.1"), ("site", s "virginia"), ("addrs", s "198.51.100.1"), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("region", s "us"), ("key", s "us.example."), ("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "sorry")]
--- >>> (rs, [(_, t)]) <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
+-- >>> (rs, _, [(_, t)]) <- makeSites "example." $ ("transfer", s "axfr") : regional ++ [("target", s "www.example."), ("in-region", s "us"), ("failover-groups", CV_Strings ["virginia", "tokyo"])]
 -- >>> rs
--- [Region {regionName = "us", regionKey = "us.example."}]
+-- [Region {regionName = "us", regionKey = Just "us.example.", regionCountries = []}]
 -- >>> [(r, map groupName $ targetFailover u, siteName $ targetFinalSite u) | (r, u) <- targetRegions t]
 -- [("us",["virginia","tokyo"],"sorry")]
 -- >>> makeSites "example." $ regional ++ [("target", s "www.example."), ("in-region", s "eu"), ("failover-groups", s "tokyo")]
@@ -174,7 +184,20 @@ noStatus = Status [] []
 -- *** Exception: user error (ftp.example. in-region us: no target without in-region)
 -- ...
 -- >>> makeSites "example." $ ("transfer", s "clove-axfr") : regional
--- *** Exception: user error (transfer: clove-axfr is not supported yet)
+-- *** Exception: user error (us: key: only with transfer: axfr)
+-- ...
+--
+-- With @transfer: clove-axfr@, a region is given by countries.
+--
+-- >>> let cs = ("transfer", s "clove-axfr") : take 6 regional
+-- >>> let www' = [("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "sorry")]
+-- >>> (\(rs', m, _) -> (rs', m)) <$> makeSites "example." (cs ++ [("region", s "jp"), ("country", CV_Strings ["JP", "KR"])] ++ www')
+-- ([Region {regionName = "jp", regionKey = Nothing, regionCountries = ["JP","KR"]}],CloveAxfr)
+-- >>> makeSites "example." $ cs ++ [("region", s "jp"), ("country", s "JP"), ("region", s "kr"), ("country", CV_Strings ["KR", "JP"])] ++ www'
+-- *** Exception: user error (country given more than once: JP)
+-- ...
+-- >>> makeSites "example." $ cs ++ [("region", s "jp"), ("country", s "Japan")] ++ www'
+-- *** Exception: user error (jp: country: not two capital letters: Japan)
 -- ...
 -- >>> makeSites "example." $ regional ++ [("region", s "eu"), ("key", s "us.example.")]
 -- *** Exception: user error (key given more than once: us.example.)
@@ -185,7 +208,7 @@ noStatus = Status [] []
 --
 -- >>> let grouped = [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("group", s "tokyo"), ("site", s "tokyo1"), ("addrs", s "192.0.2.1"), ("weight", CV_Int 3)]
 -- >>> let www = [("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "sorry"]), ("final-site", s "sorry")]
--- >>> (_, [(_, gt)]) <- makeSites "example." $ grouped ++ www
+-- >>> (_, _, [(_, gt)]) <- makeSites "example." $ grouped ++ www
 -- >>> [(groupName g, [(siteName x, siteWeight x) | x <- groupSites g]) | g <- targetFailover gt]
 -- [("tokyo",[("tokyo1",3)]),("sorry",[("sorry",1)])]
 -- >>> makeSites "example." $ grouped ++ [("site", s "tokyo2"), ("addrs", s "192.0.2.2")] ++ www
@@ -212,19 +235,20 @@ noStatus = Status [] []
 -- >>> makeSites "example." $ grouped ++ [("site", s "tokyo2"), ("addrs", s "192.0.2.2"), ("weight", CV_Int 256)] ++ www
 -- *** Exception: user error (tokyo2: weight: not in 1..255)
 -- ...
-makeSites :: Domain -> [Conf] -> IO ([Region], Sites)
+makeSites :: Domain -> [Conf] -> IO ([Region], Method, Sites)
 makeSites zone conf = do
     ref0 <- newIORef []
     transfer <- getting ref0 before "transfer" id "axfr"
     checkUnknown "" ref0 before
     checkRepeated "" before
-    case transfer :: String of
-        "axfr" -> pure ()
-        "clove-axfr" -> failure "transfer: clove-axfr is not supported yet"
+    method <- case transfer :: String of
+        "axfr" -> pure ByAxfr
+        "clove-axfr" -> pure CloveAxfr
         _ -> failure $ "transfer: neither axfr nor clove-axfr: " ++ transfer
-    regions <- mapM makeRegion [c | c@(("region", _) : _) <- sections]
+    regions <- mapM (makeRegion method) [c | c@(("region", _) : _) <- sections]
     dupl "region" $ map regionName regions
-    dupl "key" $ map (toRepresentation . regionKey) regions
+    dupl "key" [toRepresentation k | Just k <- map regionKey regions]
+    dupl "country" $ concatMap regionCountries regions
     placed <- place Nothing False sections
     sites <- mapM makeSite [(g, c) | Right (g, c) <- placed]
     names <- mapM makeGroupName [c | Left c <- placed]
@@ -238,11 +262,11 @@ makeSites zone conf = do
     mapM_ (\n -> when (null $ members n) $ failure $ "group: " ++ n ++ ": no site") names
     let targetsOf regional = [c | c@(("target", _) : _) <- sections, regional == any ((== "in-region") . fst) c]
         env = (map snd sites, groups, [(siteName st, n) | (Just n, st) <- sites])
-    bases <- mapM (makeTarget env regions []) $ targetsOf False
+    bases <- mapM (makeTarget method env regions []) $ targetsOf False
     dupl "target" $ map (toRepresentation . fst3) bases
-    regionals <- mapM (makeTarget env regions [(d, t) | (d, _, t) <- bases]) $ targetsOf True
+    regionals <- mapM (makeTarget method env regions [(d, t) | (d, _, t) <- bases]) $ targetsOf True
     dupl "target with in-region" [toRepresentation d ++ " " ++ r | (d, r, _) <- regionals]
-    pure (regions, [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases])
+    pure (regions, method, [(d, t{targetRegions = [(r, u) | (d', r, u) <- regionals, d' == d]}) | (d, _, t) <- bases])
   where
     (before, rest0) = break begins conf
     sections = loop rest0
@@ -254,15 +278,25 @@ makeSites zone conf = do
         ds -> failure $ what ++ " given more than once: " ++ unwords ds
     fst3 (x, _, _) = x
 
-    makeRegion c = do
+    makeRegion method c = do
         ref <- newIORef []
         name <- getting ref c "region" id ""
         key <- getting ref c "key" id ("" :: String)
+        countries <- getting ref c "country" id []
         checkUnknown (name ++ ": ") ref c
         checkRepeated (name ++ ": ") c
         when (null name) $ failure "region: no name"
-        when (null key) $ failure $ name ++ ": no key"
-        pure $ Region name $ fromRepresentation key
+        case method of
+            ByAxfr -> do
+                unless (null countries) $ failure $ name ++ ": country: only with transfer: clove-axfr"
+                when (null key) $ failure $ name ++ ": no key"
+            CloveAxfr -> do
+                unless (null key) $ failure $ name ++ ": key: only with transfer: axfr"
+                when (null countries) $ failure $ name ++ ": no country"
+        case filter (\x -> length x /= 2 || not (all (`elem` ['A' .. 'Z']) x)) countries of
+            [] -> pure ()
+            x : _ -> failure $ name ++ ": country: not two capital letters: " ++ x
+        pure $ Region name (if null key then Nothing else Just $ fromRepresentation key) countries
 
     -- Each site with the group it is in, by the order of the sections.
     -- Sites and groups come before regions and targets.
@@ -302,7 +336,7 @@ makeSites zone conf = do
     address name w = maybe (failure $ name ++ ": not an address: " ++ w) pure $ readMaybe w
 
     -- With @in-region@, what is left out is taken from the base.
-    makeTarget (sites, groups, memberOf) regions bases c = do
+    makeTarget method (sites, groups, memberOf) regions bases c = do
         ref <- newIORef []
         d <- getting ref c "target" id ""
         rg <- getting ref c "in-region" id ""
@@ -311,7 +345,9 @@ makeSites zone conf = do
             here = failure . ((label ++ ": ") ++)
             findGroup x = case (lookup x [(groupName g, g) | g <- groups], lookup x memberOf) of
                 (Just g, _)
-                    | length (groupSites g) > 1 -> here $ "failover-groups: " ++ x ++ ": more than one site, which only clove-axfr serves"
+                    | method == ByAxfr
+                    , length (groupSites g) > 1 ->
+                        here $ "failover-groups: " ++ x ++ ": more than one site, which only clove-axfr serves"
                     | otherwise -> pure g
                 (_, Just g) -> here $ "failover-groups: " ++ x ++ " is a site in the group " ++ g
                 _ -> here $ "no such group or site: " ++ x
@@ -361,7 +397,7 @@ failure = E.ioError . E.userError
 -- | The regions and the sites of a zone, from the file named by
 --   @gslb-file@.  This function throws 'IOError', also when there is no
 --   such file.
-loadSites :: Domain -> FilePath -> IO ([Region], Sites)
+loadSites :: Domain -> FilePath -> IO ([Region], Method, Sites)
 loadSites zone file = do
     there <- doesFileExist file
     unless there $ failure $ "gslb-file: no such file: " ++ file
@@ -425,14 +461,20 @@ choose [] _ rrs = rrs
 choose sites st rrs = filter keep rrs
   where
     keep r = case (lookup (rrname r) sites, addrOf r) of
-        (Just t, Just ip) -> ip `elem` chosen t (rrname r) (rrtype r)
+        (Just t, Just ip) -> ip `elem` concatMap snd (candidates st rrs (rrname r) t)
         _ -> True
-    chosen t name typ = case filter alive $ targetFailover t of
-        g : _ -> concat [filter (isUp st t g s) $ ofType s | s <- groupSites g]
-        [] -> ofType $ targetFinalSite t
-      where
-        ofType s = filter (`elem` addrsOf rrs name typ) $ siteAddrs s
-        alive g = or [any (isUp st t g s) $ filter (`elem` addrsOf rrs name A ++ addrsOf rrs name AAAA) $ siteAddrs s | s <- groupSites g]
+
+-- | The sites a query for a target may be answered from, each with its
+--   addresses up in the zone: those of the first group with an address
+--   up, A and AAAA together, or else the final site, whatever is up or
+--   down.
+candidates :: Status -> [ResourceRecord] -> Domain -> Target -> [(Site, [IP])]
+candidates st rrs name t = case filter alive $ targetFailover t of
+    g : _ -> [(s, filter (isUp st t g s) $ inZone s) | s <- groupSites g]
+    [] -> [(targetFinalSite t, inZone $ targetFinalSite t)]
+  where
+    inZone s = filter (`elem` addrsOf rrs name A ++ addrsOf rrs name AAAA) $ siteAddrs s
+    alive g = or [any (isUp st t g s) $ inZone s | s <- groupSites g]
 
 -- | The sites as a region is served them.
 --

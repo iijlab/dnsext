@@ -1,3 +1,4 @@
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -6,6 +7,7 @@ module Axfr (
     transfer,
     tcpAllowAXFR,
     client,
+    axfrQuery,
 ) where
 
 import qualified Control.Exception as E
@@ -33,6 +35,7 @@ import DNS.Types.Encode
 import DNS.Types.Time (EpochTime)
 
 import Exception
+import Meta (metaOf)
 import Net
 import Types
 
@@ -66,27 +69,32 @@ unanswered Env{..} ip port dom what why = do
 --   zone hands itself to.
 tcpAllowAXFR :: SockAddr -> Sender -> DNSMessage -> ZoneAlist -> IO Transfer
 tcpAllowAXFR sa sender msg zoneAlist = case List.lookup dom zoneAlist of -- exact match
-    Nothing -> return TransferRefused
+-- The meta zone goes to whoever the zone goes to (design/GSLB.md).
+    Nothing -> case metaOf dom >>= (`List.lookup` zoneAlist) of
+        Nothing -> return TransferRefused
+        Just zoneref -> do
+            zone <- readIORef zoneref
+            return $ case zoneMetaDB zone of
+                Just (db, batches) | zoneReady zone, granted zone -> TransferOk zone{zoneDB = db, zoneBatches = batches}
+                _ -> TransferRefused
     Just zoneref -> do
         zone <- readIORef zoneref
         -- Transferring a zone which is not loaded would hand out the
         -- empty database, that is a zero record AXFR response.
-        if not (zoneReady zone)
-            then return TransferRefused
-            else return $ case zoneTransferKey zone of
-                _
-                    | regional zone, zoneAllowTransfer zone, unlisted zone || byAddress zone -> TransferOk $ versionFor sender zone
-                -- With addresses listed as well, both have to hold.
-                Just key
-                    | senderKey sender == Just key, unlisted zone || byAddress zone -> TransferOk zone
-                    | otherwise -> TransferRefused
-                Nothing
-                    | byAddress zone -> TransferOk zone
-                    | otherwise -> TransferRefused
+        return $
+            if
+                | not (zoneReady zone) -> TransferRefused
+                | regional zone, zoneAllowTransfer zone, unlisted zone || byAddress zone -> TransferOk $ versionFor sender zone
+                | granted zone -> TransferOk zone
+                | otherwise -> TransferRefused
   where
     dom = qname $ question msg
+    -- With addresses listed as well as a key, both have to hold.
+    granted zone = case zoneTransferKey zone of
+        Just key -> senderKey sender == Just key && (unlisted zone || byAddress zone)
+        Nothing -> byAddress zone
     -- A region's key is granted that region's version (design/GSLB.md).
-    regional zone = any ((== senderKey sender) . Just . snd) $ zoneRegions zone
+    regional zone = any (\(_, k) -> isJust k && k == senderKey sender) $ zoneRegions zone
     unlisted zone = null (T.toList $ zoneAllowTransfer4 zone) && null (T.toList $ zoneAllowTransfer6 zone)
     -- A route table is asked for one family or the other, so which
     -- one the peer is has to be decided first, and an IPv4 peer seen

@@ -17,7 +17,8 @@ import DNS.TSIG (TSIGKey)
 import DNS.Types
 import DNS.Types.Time (EpochTime)
 
-import Site (HealthCheckConf, Sites, Status)
+import Meta (Meta)
+import Site (HealthCheckConf, Method, Sites, Status)
 
 ----------------------------------------------------------------
 
@@ -111,8 +112,20 @@ data Zone = Zone
     -- ^ Records last obtained from the source, kept so that the zone
     --   can be signed again without transferring it again.
     , zoneSites :: Sites
-    , zoneRegions :: [(String, TSIGKey)]
-    -- ^ Each region, with the key its version is chosen by
+    , zoneMethod :: Method
+    , zoneRegions :: [(String, Maybe TSIGKey)]
+    -- ^ Each region, with the key its version is chosen by, which
+    --   only @transfer: axfr@ has
+    , zoneMetaDB :: Maybe (DB, IORef (Maybe [[ResourceRecord]]))
+    -- ^ The meta zone a primary with @transfer: clove-axfr@
+    --   transfers, in the shape of 'zoneDB' and 'zoneBatches'
+    , zoneMeta :: Maybe Meta
+    -- ^ The meta zone a secondary chooses answers from
+    , zoneMetaWanted :: Bool
+    -- ^ Whether a notify for the meta zone has come since it was last
+    --   asked for
+    , zoneMetaTried :: Maybe Serial
+    -- ^ The serial of the zone the meta zone was last asked for with
     , zoneChecked :: [(HealthCheckConf, IP)]
     -- ^ The addresses the checks found down, with how they were checked
     , zoneStatus :: Status
@@ -181,7 +194,7 @@ data Sender
 -- | The zone as the sender sees it: a region's version for a message
 --   signed with that region's key, and the default one otherwise.
 versionFor :: Sender -> Zone -> Zone
-versionFor sender z = case [r | (r, k) <- zoneRegions z, senderKey sender == Just k] of
+versionFor sender z = case [r | (r, Just k) <- zoneRegions z, senderKey sender == Just k] of
     r : _
         | Just (db, batches) <- Prelude.lookup r (zoneRegionDBs z) ->
             z{zoneDB = db, zoneBatches = batches}

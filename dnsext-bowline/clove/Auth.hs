@@ -17,11 +17,13 @@ import Data.IORef
 import Data.IP
 import Network.Socket
 import System.Posix.Time (epochTime)
+import System.Random (randomRIO)
 
 import Axfr
 import DNS.TSIG
 import DNS.Types.Time (EpochTime)
 import Exception
+import Meta (answerFromMeta, metaOf, metaSerial)
 import TSIGKeys
 import Types
 import Zone
@@ -149,7 +151,16 @@ response Proto{..} seal zoneAlist sa sender query dom = case findZoneFor (qtype 
         -- names we simply know nothing about, and downstream caches
         -- would keep the denial.
         if zoneReady zone
-            then sendReply sa $ seal $ spoofed (zoneSpoof zone) $ getAnswer (zoneDB zone) query
+            then do
+                -- The meta zone only goes with the serial it was made
+                -- for (design/GSLB.md).
+                mreply <- case zoneMeta zone of
+                    Just meta
+                        | metaSerial meta == soa_serial (dbRD_SOA $ zoneDB zone) ->
+                            answerFromMeta meta "" (zoneDB zone) query $ \n -> randomRIO (0, n - 1)
+                    _ -> pure Nothing
+                let reply = maybe (getAnswer (zoneDB zone) query) id mreply
+                sendReply sa $ seal $ spoofed (zoneSpoof zone) reply
             else sendReply sa $ seal $ serverFailure query
 
 -- | Attaching to a reply what the zone was configured to send beyond
@@ -196,22 +207,30 @@ spoofed Spoof{..} reply = attached $ stripped $ denied reply
 --   answer to a signed notify is signed either way.
 handleNotify :: Proto -> Seal -> ZoneAlist -> SockAddr -> Sender -> DNSMessage -> IO ()
 handleNotify Proto{..} seal zoneAlist sa sender query = case lookup dom zoneAlist of -- exact match
-    Nothing -> refuse
-    Just zoneref -> do
+    Just zoneref -> judge zoneref $ pure ()
+    -- A notify for the meta zone is judged as one for the zone
+    -- (design/GSLB.md).
+    Nothing -> case metaOf dom >>= (`lookup` zoneAlist) of
+        Just zoneref -> judge zoneref $ atomicModifyIORef' zoneref $ \z -> (z{zoneMetaWanted = True}, ())
+        Nothing -> refuse
+  where
+    judge :: IORef Zone -> IO () -> IO ()
+    judge zoneref before = do
         Zone{..} <- readIORef zoneref
         case zoneAllowNotifyKey of
             -- With addresses listed as well, both have to hold.
             Just key
-                | senderKey sender == Just key, null zoneAllowNotifyAddrs || listed zoneAllowNotifyAddrs -> heard zoneWakeUp
+                | senderKey sender == Just key, null zoneAllowNotifyAddrs || listed zoneAllowNotifyAddrs -> heard before zoneWakeUp
                 | otherwise -> refuse
             Nothing
-                | listed zoneAllowNotifyAddrs -> heard zoneWakeUp
+                | listed zoneAllowNotifyAddrs -> heard before zoneWakeUp
                 | otherwise -> refuse
-  where
     dom = qname $ question query
     listed addrs = maybe False ((`elem` addrs) . fst) $ fromSockAddr sa
-    heard wake = do
+    heard :: IO () -> IO () -> IO ()
+    heard before wake = do
         sendReply sa $ seal $ fromQuery query
+        before
         wake
     refuse = sendReply sa $ seal $ refusal query
 

@@ -31,6 +31,7 @@ import qualified DNS.Types as DNS
 import DNS.Types.Time (EpochTime)
 import Data.IORef
 import Data.List (isPrefixOf)
+import Data.Maybe (isJust)
 import Data.Word (Word16)
 
 import qualified Auth
@@ -38,6 +39,7 @@ import Config
 import Exception
 import HealthCheck (healthCheck)
 import KeyFile
+import Meta (metaName)
 import Net
 import Notify
 import TSIGKeys
@@ -439,6 +441,7 @@ syncZone env zoneref = do
     load rolled = do
         before <- served <$> readIORef zoneref
         updateZone env rolled zoneref
+        updateMeta env zoneref
         after <- served <$> readIORef zoneref
         when (after /= before) $ notifyWithZone env zoneref
     served Zone{..}
@@ -488,9 +491,13 @@ notifyWithZone env zoneref = do
     -- empty database of a zone which failed to load carries the root as
     -- its apex, and we would be notifying our secondaries about ".".
     -- One for each version, signed with the key it is chosen by.
+    -- The meta zone goes along with the default one (design/GSLB.md).
     when zoneReady $
         sequence_
-            [ notify env key zoneName ip zoneNotifyPort
-            | key <- zoneNotifyKey : map (Just . snd) zoneRegions
+            [ notify env key name ip zoneNotifyPort
+            | (key, name) <-
+                (zoneNotifyKey, zoneName)
+                    : [(zoneNotifyKey, metaName zoneName) | isJust zoneMetaDB]
+                    ++ [(Just k, zoneName) | (_, Just k) <- zoneRegions]
             , ip <- zoneNotifyAddrs
             ]
