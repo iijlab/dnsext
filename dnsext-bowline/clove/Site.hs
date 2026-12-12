@@ -5,6 +5,7 @@
 module Site (
     Site (..),
     Target (..),
+    HealthCheckConf (..),
     Sites,
     Mark (..),
     Status (..),
@@ -13,6 +14,7 @@ module Site (
     loadSites,
     loadMarks,
     choose,
+    monitored,
     unusedInSites,
 ) where
 
@@ -21,6 +23,7 @@ import Control.Monad (unless, when)
 import Data.IORef
 import Data.IP
 import Data.List (nub, sort, (\\))
+import Network.Socket (PortNumber)
 import System.Directory (doesFileExist)
 import qualified System.IO.Error as E
 import Text.Read (readMaybe)
@@ -35,12 +38,14 @@ import Config (checkRepeated, checkUnknown, getting)
 -- >>> import DNS.Types
 -- >>> let a n i = ResourceRecord n A IN 60 (rd_a i)
 -- >>> let aaaa n i = ResourceRecord n AAAA IN 60 (rd_aaaa i)
+-- >>> let hc = HealthCheckConf 80 10 5 3 3
 -- >>> let tokyo = Site "tokyo" ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]
 -- >>> let osaka = Site "osaka" ["198.51.100.1", "198.51.100.2"]
 -- >>> let sorry = Site "sorry" ["203.0.113.1"]
--- >>> let sites = [("www.example.", Target [tokyo, osaka] sorry)]
+-- >>> let sites = [("www.example.", Target [tokyo, osaka] sorry hc)]
 -- >>> let rrs = [a "www.example." "192.0.2.1", a "www.example." "192.0.2.2", a "www.example." "192.0.2.3", a "www.example." "198.51.100.1", a "www.example." "198.51.100.2", a "www.example." "203.0.113.1", aaaa "www.example." "2001:db8::1"]
 -- >>> let served st = [show (rrtype r) ++ " " ++ maybe "" show (addrOf r) | r <- choose sites st rrs]
+-- >>> let checked ips = Status (sort [(hc, ip) | ip <- ips]) []
 -- >>> let s = CV_String
 
 ----------------------------------------------------------------
@@ -57,22 +62,38 @@ data Target = Target
     { targetFailover :: [Site]
     -- ^ In order of priority
     , targetFinalSite :: Site
+    , targetHealthCheck :: HealthCheckConf
     }
     deriving (Eq, Show)
 
 type Sites = [(Domain, Target)]
 
+-- | How the addresses of a target are checked: by connecting to them
+--   over TCP.  Times are in seconds.
+data HealthCheckConf = HealthCheckConf
+    { healthCheckPort :: PortNumber
+    , healthCheckInterval :: Int
+    , healthCheckTimeout :: Int
+    , healthCheckDown :: Int
+    -- ^ Failures in a row which take an address down
+    , healthCheckUp :: Int
+    -- ^ Successes in a row which bring it back
+    }
+    deriving (Eq, Ord, Show)
+
 -- | What the file @down@ of a zone names: an address or a site.
 data Mark = MarkAddr IP | MarkSite String deriving (Eq, Ord, Show)
 
 data Status = Status
-    { statusDown :: [Mark]
+    { statusChecked :: [(HealthCheckConf, IP)]
+    -- ^ The addresses the checks found down, with how they were checked
+    , statusDown :: [Mark]
     -- ^ Taken down by hand
     }
     deriving (Eq, Show)
 
 noStatus :: Status
-noStatus = Status []
+noStatus = Status [] []
 
 ----------------------------------------------------------------
 
@@ -82,6 +103,8 @@ noStatus = Status []
 --
 -- >>> (== sites) <$> makeSites "example." [("site", s "tokyo"), ("addrs", CV_Strings ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]), ("site", s "osaka"), ("addrs", CV_Strings ["198.51.100.1", "198.51.100.2"]), ("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("failover-groups", CV_Strings ["tokyo", "osaka"]), ("final-site", s "sorry")]
 -- True
+-- >>> map (healthCheckPort . targetHealthCheck . snd) <$> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-port", CV_Int 443)]
+-- [443]
 -- >>> makeSites "example." [("target", s "www.example."), ("failover-groups", s "tokyo"), ("final-site", s "tokyo")]
 -- *** Exception: user error (www.example.: no such site: tokyo)
 -- ...
@@ -93,6 +116,9 @@ noStatus = Status []
 -- ...
 -- >>> makeSites "example." [("site", s "sorry"), ("addr", s "203.0.113.1")]
 -- *** Exception: user error (sorry: unknown setting: addr)
+-- ...
+-- >>> makeSites "example." [("site", s "sorry"), ("addrs", s "203.0.113.1"), ("target", s "www.example."), ("final-site", s "sorry"), ("health-check-interval", CV_Int 0)]
+-- *** Exception: user error (www.example.: health-check-interval: not positive)
 -- ...
 makeSites :: Domain -> [Conf] -> IO Sites
 makeSites zone conf = do
@@ -129,17 +155,25 @@ makeSites zone conf = do
         d <- getting ref c "target" id ""
         fo <- getting ref c "failover-groups" id []
         lr <- getting ref c "final-site" id ""
+        port <- getting ref c "health-check-port" id 80
+        interval <- getting ref c "health-check-interval" id 10
+        tout <- getting ref c "health-check-timeout" id 5
+        down <- getting ref c "health-check-down" id 3
+        up <- getting ref c "health-check-up" id 3
         checkUnknown (d ++ ": ") ref c
         checkRepeated (d ++ ": ") c
         let dom = fromRepresentation d
             here = failure . ((d ++ ": ") ++)
             find x = maybe (here $ "no such site: " ++ x) pure $ lookup x [(siteName st, st) | st <- sites]
         unless (dom `isSubDomainOf` zone) $ here "not in the zone"
-        targets <- mapM find fo
+        fo' <- mapM find fo
         dupl (d ++ ": failover-groups") fo
         when (null lr) $ here "no final-site"
         last' <- find lr
-        pure (dom, Target targets last')
+        mapM_
+            (\(k, v) -> when (v <= (0 :: Int)) $ here $ k ++ ": not positive")
+            [("health-check-interval", interval), ("health-check-timeout", tout), ("health-check-down", down), ("health-check-up", up)]
+        pure (dom, Target fo' last' $ HealthCheckConf port interval tout down up)
 
 failure :: String -> IO a
 failure = E.ioError . E.userError
@@ -181,16 +215,18 @@ absent e
 --   which may be none; with no such site, the final site serves,
 --   whatever is up or down.
 --
--- >>> served $ Status []
+-- >>> served $ checked []
 -- ["A 192.0.2.1","A 192.0.2.2","A 192.0.2.3","AAAA 2001:db8::1"]
--- >>> served $ Status [MarkAddr "192.0.2.1"]
+-- >>> served $ checked ["192.0.2.1"]
 -- ["A 192.0.2.2","A 192.0.2.3","AAAA 2001:db8::1"]
--- >>> served $ Status [MarkAddr "192.0.2.1", MarkAddr "192.0.2.2", MarkAddr "192.0.2.3"]
+-- >>> served $ checked ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
 -- ["AAAA 2001:db8::1"]
--- >>> served $ Status [MarkSite "tokyo"]
+-- >>> served $ checked ["192.0.2.1", "192.0.2.2", "192.0.2.3", "2001:db8::1"]
 -- ["A 198.51.100.1","A 198.51.100.2"]
--- >>> served $ Status [MarkSite "tokyo", MarkSite "osaka"]
+-- >>> served $ checked ["192.0.2.1", "192.0.2.2", "192.0.2.3", "198.51.100.1", "198.51.100.2", "2001:db8::1"]
 -- ["A 203.0.113.1"]
+-- >>> served $ Status [] [MarkSite "tokyo"]
+-- ["A 198.51.100.1","A 198.51.100.2"]
 choose :: Sites -> Status -> [ResourceRecord] -> [ResourceRecord]
 choose [] _ rrs = rrs
 choose sites st rrs = filter keep rrs
@@ -199,14 +235,31 @@ choose sites st rrs = filter keep rrs
         (Just t, Just ip) -> ip `elem` chosen t (rrname r) (rrtype r)
         _ -> True
     chosen t name typ = case filter alive $ targetFailover t of
-        s : _ -> filter (isUp st s) $ ofType s
+        s : _ -> filter (isUp st t s) $ ofType s
         [] -> ofType $ targetFinalSite t
       where
         ofType s = filter (`elem` addrsOf rrs name typ) $ siteAddrs s
-        alive s = any (isUp st s) $ filter (`elem` addrsOf rrs name A ++ addrsOf rrs name AAAA) $ siteAddrs s
+        alive s = any (isUp st t s) $ filter (`elem` addrsOf rrs name A ++ addrsOf rrs name AAAA) $ siteAddrs s
 
-isUp :: Status -> Site -> IP -> Bool
-isUp st s ip = MarkSite (siteName s) `notElem` statusDown st && MarkAddr ip `notElem` statusDown st
+isUp :: Status -> Target -> Site -> IP -> Bool
+isUp st t s ip
+    | MarkSite (siteName s) `elem` statusDown st || MarkAddr ip `elem` statusDown st = False
+    | otherwise = (targetHealthCheck t, ip) `notElem` statusChecked st
+
+-- | The addresses to check, with how: those of the zone in the sites
+--   which targets fail over to.
+--
+-- >>> map snd $ monitored sites rrs
+-- [192.0.2.1,192.0.2.2,192.0.2.3,2001:db8::1,198.51.100.1,198.51.100.2]
+monitored :: Sites -> [ResourceRecord] -> [(HealthCheckConf, IP)]
+monitored sites rrs =
+    nub
+        [ (targetHealthCheck t, ip)
+        | (name, t) <- sites
+        , s <- targetFailover t
+        , ip <- siteAddrs s
+        , ip `elem` addrsOf rrs name A ++ addrsOf rrs name AAAA
+        ]
 
 -- | What in the sites does not fit the zone.
 --

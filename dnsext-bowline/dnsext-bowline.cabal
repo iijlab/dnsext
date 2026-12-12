@@ -157,6 +157,7 @@ executable clove
                       Axfr
                       Config
                       Exception
+                      HealthCheck
                       KeyFile
                       Net
                       Notify
