@@ -111,6 +111,8 @@ data Env = Env
     , logLines_ :: Log.PutLines IO
     , logDNSTAP_ :: DNSTAP.Message -> IO ()
     , disableV6NS_ :: Bool
+    , mixedCaseQuery_ :: Bool
+    -- ^ Mixing the letter case of names in queries to authoritative servers (DNS-0x20).
     , authPort_ :: PortNumber
     -- ^ The port authoritative servers are asked on.  53 everywhere but
     --   in a test, where a world of one's own can be stood up without

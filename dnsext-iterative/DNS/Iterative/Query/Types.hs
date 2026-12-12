@@ -18,8 +18,10 @@ module DNS.Iterative.Query.Types (
 ) where
 
 -- GHC packages
+import qualified Data.ByteString as BS
 
 -- other packages
+import Crypto.Random (getRandomBytes)
 
 -- dnsext packages
 import DNS.Do53.Client (QueryControls)
@@ -31,7 +33,7 @@ import DNS.WorkerStats (WorkerStatOP)
 -- this package
 import DNS.Iterative.Imports
 import DNS.Iterative.Query.Class
-import DNS.Iterative.Query.Norec (norec)
+import DNS.Iterative.Query.Norec (norec, noMoreTCP)
 
 ----------
 
@@ -76,8 +78,29 @@ instance MonadQuery DNSQuery where
     queryNorec dnssecOK aservers name typ = do
         env <- asksEnv id
         wstat <- asksWS id
-        norec env wstat dnssecOK aservers name typ
+        (qcase, useTCP) <- liftIO $ queryCase $ mixedCaseQuery_ env
+        norec env wstat qcase useTCP dnssecOK aservers name typ
     {-# INLINEABLE queryNorec #-}
+
+-- | The letter case of the name of the question to ask in,
+--   and a condition to ask again over TCP for a UDP response.
+--   The letter case is mixed for the first argument (DNS-0x20).
+queryCase :: Bool -> IO (QNameCase, Question -> DNSMessage -> Bool)
+queryCase False = pure (lowerCase, noMoreTCP)
+queryCase True = (\qcase -> (qcase, caseDiffers qcase)) <$> randomCase
+
+-- | The name of the question is not in the letter case as asked (DNS-0x20).
+--
+-- >>> :seti -XOverloadedStrings
+-- >>> q = Question "www.example.jp." A IN
+-- >>> asked = qnameCase ["WwW", "example", "jp"]
+-- >>> [caseDiffers asked q defaultResponse{question = q, questionCase = c} | c <- [asked, lowerCase]]
+-- [False,True]
+caseDiffers :: QNameCase -> Question -> DNSMessage -> Bool
+caseDiffers qcase q msg = ((/=) `on` (`inCase` wireLabels (qname q))) qcase (questionCase msg)
+
+randomCase :: IO QNameCase
+randomCase = QNameCase . BS.foldl' (\n w -> n `unsafeShiftL` 8 .|. fromIntegral w) 0 <$> getRandomBytes 32
 
 runQueryT :: MonadIO m => QueryT m a -> Env -> WorkerStatOP -> QueryParam -> m (Either QueryError a, QueryState)
 runQueryT q e w p = do

@@ -116,6 +116,7 @@ runConfig tcache gcache@GlobalCache{..} mng0 reloadInfo ruid conf@Config{..} = d
                         , logLines_ = putLines
                         , logDNSTAP_ = putDNSTAP
                         , disableV6NS_ = disable_v6_ns
+                        , mixedCaseQuery_ = cnf_mixed_case_query
                         , authPort_ = cnf_auth_port
                         , chaosZones_ = chaosZones
                         , localZones_ = getLocalZones cnf_local_zones
