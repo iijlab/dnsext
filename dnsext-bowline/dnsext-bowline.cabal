@@ -201,6 +201,7 @@ executable clove
         directory,
         filepath,
         network,
+        process,
         -- dnsext packages
         dnsext-auth,
         dnsext-dnssec,
