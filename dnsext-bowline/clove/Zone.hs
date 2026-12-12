@@ -22,6 +22,7 @@ import Data.List
 import Data.Maybe
 import GHC.Event
 import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
 import qualified System.IO.Error as E
 import System.Posix.Time (epochTime)
 import Text.Read
@@ -42,6 +43,7 @@ import Exception
 import KeyFile
 import Net (unmapRange)
 import Serial
+import Site
 import TSIGKeys
 import Types
 
@@ -91,6 +93,12 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     -- configuration is fatal instead of being degraded into "unsigned".
     msigning <- withZoneName $ readSigning zcheck env zone zoneconf
     spoof <- withZoneName $ readSpoof zcheck zoneconf
+    sites <- if null cnf_gslb_file then pure [] else withZoneName $ loadSites zone cnf_gslb_file
+    -- Only a signed zone has a serial of its own to move (design/GSLB.md).
+    when (not (null cnf_gslb_file) && not cnf_signing) $
+        withZoneName $
+            E.ioError $
+                E.userError "gslb-file: only for a zone with signing: yes"
     notifyKey <- withZoneName $ namedKey keys "notify-key" cnf_notify_key
     -- Each switch gates its key as it does its address list below.
     allowNotifyKey <- gated cnf_allow_notify <$> withZoneName (namedKey keys "allow-notify-key" cnf_allow_notify_key)
@@ -142,6 +150,8 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneDB = emptyDB
             , zoneBatches = batches
             , zoneRRs = []
+            , zoneSites = sites
+            , zoneStatus = noStatus
             , zoneReady = False
             , zoneFromFile = fromFile source
             , zoneAnswered = now
@@ -235,6 +245,7 @@ updateZone env rolled zoneref = do
                         , zoneDB = loadedDB
                         , zoneBatches = loadedBatches
                         , zoneRRs = loadedRRs
+                        , zoneStatus = loadedStatus
                         , zoneAnswered = now
                         , zoneFailing = False
                         }
@@ -249,6 +260,7 @@ updateZone env rolled zoneref = do
                         , zoneDB = loadedDB
                         , zoneBatches = loadedBatches
                         , zoneRRs = loadedRRs
+                        , zoneStatus = loadedStatus
                         , zoneFailing = True
                         }
   where
@@ -308,6 +320,7 @@ data Loaded = Loaded
     -- ^ Empty for a database just built, and the one the zone already
     --   has where the database is the one it already has.
     , loadedRRs :: [ResourceRecord]
+    , loadedStatus :: Status
     , loadedAnswered :: Bool
     -- ^ Whether the source answered.  False when it could not be reached
     --   or would not be believed, in which case what is here is what was
@@ -325,12 +338,13 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     Just signing -> signed signing
   where
     -- A database just built has nothing cut up yet.
-    loadedWith db rrs answered = do
+    loadedWith db rrs answered status = do
         batches <- newIORef Nothing
-        return $ Loaded db batches rrs answered
+        return $ Loaded db batches rrs status answered
 
     zone = zoneName z
     source = zoneSource z
+    sites = zoneSites z
     oldRRs = zoneRRs z
     key = zoneSourceKey z
     zoneDir = zoneDirectory zone
@@ -351,9 +365,9 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
             Transferred rrs -> do
                 db <- makeDBforSecondary (zoneCheck z) zone rrs
                 saveSerial zoneDir $ soa_serial $ fst $ dbSOA db
-                loadedWith db rrs True
-            Unchanged -> return $ Loaded (zoneDB z) (zoneBatches z) oldRRs True
-            Unreachable -> return $ Loaded (zoneDB z) (zoneBatches z) oldRRs False
+                loadedWith db rrs True noStatus
+            Unchanged -> return $ Loaded (zoneDB z) (zoneBatches z) oldRRs noStatus True
+            Unreachable -> return $ Loaded (zoneDB z) (zoneBatches z) oldRRs noStatus False
 
     -- What a signed zone owes each signed zone below it which clove
     -- also serves.  Without the DS the delegation is insecure, so the
@@ -393,12 +407,19 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         createDirectoryIfMissing True zoneDir
         mupstream <- loadUpstreamSerial zoneDir
         got <- renewed <$> loadSource env key zone (sinceSerial oldRRs mupstream) source
-        -- Signed again only for something new or a rollover, so that the
-        -- serial moves exactly when the zone does (#312).
-        case (got, rolled) of
-            (Unchanged, False) -> kept True
-            (Unreachable, False) -> kept False
-            _ -> signWith signing $ said got
+        status <-
+            if null sites
+                then pure noStatus
+                else Status <$> loadMarks sites (zoneDir </> "down")
+        -- Signed again only for something new, a rollover or a change in
+        -- what the sites serve, so that the serial moves exactly when the
+        -- zone does (#312).
+        let served st = choose sites st oldRRs
+            moved = status /= zoneStatus z && served status /= served (zoneStatus z)
+        case (got, rolled || moved) of
+            (Unchanged, False) -> kept status True
+            (Unreachable, False) -> kept status False
+            _ -> signWith signing status $ said got
 
     -- A ZSK is published for one rollover duration before it signs and
     -- one after, which covers the caches only if every TTL is shorter.
@@ -423,7 +444,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     renewed (Transferred rrs) | rrs == oldRRs = Unchanged
     renewed got = got
 
-    kept = return . Loaded (zoneDB z) (zoneBatches z) oldRRs
+    kept status = return . Loaded (zoneDB z) (zoneBatches z) oldRRs status
 
     -- Falling back on the records obtained last time when the source
     -- has nothing new, or nothing to say at all.  The flag says whether
@@ -432,12 +453,13 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     said Unchanged = (True, oldRRs)
     said Unreachable = (False, oldRRs)
 
-    signWith Signing{..} (answered, rrs0) = do
+    signWith Signing{..} status (answered, rrs0) = do
         mserial <- loadSerial zoneDir
         (soa0, soarr0, rrs) <- checkRRs rrs0
         checkUnsigned rrs
         when (zoneCheck z == Checked) $ checkChildDS rrs
         warnTTL signingZSKRollover $ soarr0 : rrs
+        mapM_ (\w -> envPutLines env WARNING Nothing [zoneLabel zone ++ w]) $ unusedInSites sites rrs
         let soa = soa0{soa_serial = nextSerial (soa_serial soa0) mserial}
             soarr = soarr0{rdata = toRData soa}
             -- TTL of the DNSKEY RRset: the zone's own, taken from the
@@ -460,12 +482,12 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         let signZone = maybe signZone0 (`inNameOf` signZone0) signingSigner
         db <-
             makeDBforPrimary (zoneCheck z) zone signingN3P signKey signZone $
-                soarr : rrs ++ [dnskeyrr, dnskeyrr0, dnskeyrr1, dnskeyrr2]
+                soarr : choose sites status rrs ++ [dnskeyrr, dnskeyrr0, dnskeyrr1, dnskeyrr2]
         -- Stored only after the zone has been built successfully so
         -- that a failure does not inflate the serial.
         saveSerial zoneDir $ soa_serial soa
         unless (byMySelf source) $ saveUpstreamSerial zoneDir $ soa_serial soa0
-        loadedWith db rrs0 answered
+        loadedWith db rrs0 answered status
 
 -- | Refusing to sign a zone which is signed already.
 --

@@ -17,6 +17,8 @@ import DNS.TSIG (TSIGKey)
 import DNS.Types
 import DNS.Types.Time (EpochTime)
 
+import Site (Sites, Status)
+
 ----------------------------------------------------------------
 
 data Source
@@ -105,6 +107,9 @@ data Zone = Zone
     , zoneRRs :: [ResourceRecord]
     -- ^ Records last obtained from the source, kept so that the zone
     --   can be signed again without transferring it again.
+    , zoneSites :: Sites
+    , zoneStatus :: Status
+    -- ^ What the zone was last signed with
     , zoneReady :: Bool
     , zoneFromFile :: Bool
     , zoneAnswered :: EpochTime
