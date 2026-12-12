@@ -73,24 +73,28 @@ spec = do
     prop "EDNS" . forAll genEDNSHeader $ \(edns, (fl, op, rc)) -> do
         let eh = EDNSheader edns
             m =
-                fromRight (error "prop EDNS") $ decode $ encode $ DNSMessage 1 op rc fl eh defaultQuestion [] [] []
+                fromRight (error "prop EDNS") $ decode $ encode $ DNSMessage 1 op rc fl eh defaultQuestion lowerCase [] [] []
         ednsHeader m `shouldBe` eh
 
 ----------------------------------------------------------------
 
 genDNSMessage :: Gen DNSMessage
 genDNSMessage = do
+    q <- genQuestion
+    qcase <- genQNameCase $ qname q
     DNSMessage
         <$> genWord16
         <*> genOPCODE
         <*> genRCODE 0x0f
         <*> genDNSFlags
         <*> makeEDNS
-        <*> genQuestion
+        <*> pure q
+        <*> pure qcase
         <*> listOf genResourceRecord
         <*> listOf genResourceRecord
         <*> listOf genResourceRecord
   where
+    genQNameCase d = (\n -> qnameCase $ inCase (QNameCase $ fromIntegral n) $ wireLabels d) <$> genWord8
     makeEDNS :: Gen EDNSheader
     makeEDNS =
         genBool >>= \t ->

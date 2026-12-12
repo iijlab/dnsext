@@ -9,6 +9,9 @@ module DNS.Types.Message where
 import qualified Control.Exception as E
 import Control.Monad.State.Strict (State)
 import qualified Control.Monad.State.Strict as ST
+import qualified Data.ByteString.Short as Short
+import Data.Word8 (isAsciiLower, isAsciiUpper)
+import Network.ByteOrder (goBack, save)
 
 import DNS.Types.Dict
 import DNS.Types.Domain
@@ -114,6 +117,8 @@ data DNSMessage = DNSMessage
     -- ^ EDNS pseudo-header
     , question   :: Question
     -- ^ The question for the name server
+    , questionCase :: QNameCase
+    -- ^ Letter case of the name of the question on the wire
     , answer     :: Answers
     -- ^ RRs answering the question
     , authority  :: AuthorityRecords
@@ -153,7 +158,10 @@ putDNSMessage DNSMessage{..} wbuf ref = do
             , length authority
             , length ad
             ]
-    putQ q = putQuestion Original q wbuf ref
+    putQ Question{..} = do
+        putLabelsRFC1035 qname (inCase questionCase $ wireLabels qname) wbuf ref
+        put16 wbuf $ fromTYPE qtype
+        putCLASS qclass wbuf ref
     putRR rr = putResourceRecord Original rr wbuf ref
     rcode' = (ifEDNS ednsHeader <$> id <*> nonEDNSrcode) rcode
       where
@@ -197,6 +205,7 @@ getDNSMessage rbuf ref = do
     anCount <- getInt16 rbuf
     nsCount <- getInt16 rbuf
     arCount <- getInt16 rbuf
+    questionCase <- peekQNameCase rbuf ref
     question   <- getQuestion rbuf ref
     answer     <- getResourceRecords anCount rbuf ref
     authority  <- getResourceRecords nsCount rbuf ref
@@ -263,7 +272,7 @@ minUdpSize = 512
 -- the message 'DNSHeader' and 'EDNSheader'.
 --
 -- >>> defaultQuery
--- DNSMessage {identifier = 0, opcode = OP_STD, rcode = NoError, flags = DNSFlags {isResponse = False, authAnswer = False, trunCation = False, recDesired = True, recAvailable = False, authenData = False, chkDisable = False}, ednsHeader = EDNSheader (EDNS {ednsVersion = 0, ednsUdpSize = 1232, ednsDnssecOk = False, ednsCmptAnsOk = False, ednsDelegExt = False, ednsOptions = []}), question = Question {qname = ".", qtype = A, qclass = IN}, answer = [], authority = [], additional = []}
+-- DNSMessage {identifier = 0, opcode = OP_STD, rcode = NoError, flags = DNSFlags {isResponse = False, authAnswer = False, trunCation = False, recDesired = True, recAvailable = False, authenData = False, chkDisable = False}, ednsHeader = EDNSheader (EDNS {ednsVersion = 0, ednsUdpSize = 1232, ednsDnssecOk = False, ednsCmptAnsOk = False, ednsDelegExt = False, ednsOptions = []}), question = Question {qname = ".", qtype = A, qclass = IN}, questionCase = QNameCase 0, answer = [], authority = [], additional = []}
 defaultQuery :: DNSMessage
 defaultQuery =
     DNSMessage
@@ -273,6 +282,7 @@ defaultQuery =
         , flags = defaultQueryDNSFlags
         , ednsHeader = EDNSheader defaultEDNS
         , question = defaultQuestion
+        , questionCase = lowerCase
         , answer = []
         , authority = []
         , additional = []
@@ -306,7 +316,7 @@ makeQuery idt q =
 -- EDNS OPT record).  See 'EDNSheader' for more details.
 --
 -- >>> defaultResponse
--- DNSMessage {identifier = 0, opcode = OP_STD, rcode = NoError, flags = DNSFlags {isResponse = True, authAnswer = True, trunCation = False, recDesired = True, recAvailable = True, authenData = False, chkDisable = False}, ednsHeader = NoEDNS, question = Question {qname = ".", qtype = A, qclass = IN}, answer = [], authority = [], additional = []}
+-- DNSMessage {identifier = 0, opcode = OP_STD, rcode = NoError, flags = DNSFlags {isResponse = True, authAnswer = True, trunCation = False, recDesired = True, recAvailable = True, authenData = False, chkDisable = False}, ednsHeader = NoEDNS, question = Question {qname = ".", qtype = A, qclass = IN}, questionCase = QNameCase 0, answer = [], authority = [], additional = []}
 defaultResponse :: DNSMessage
 defaultResponse =
     DNSMessage
@@ -316,6 +326,7 @@ defaultResponse =
         , flags = defaultResponseDNSFlags
         , ednsHeader = NoEDNS
         , question = defaultQuestion
+        , questionCase = lowerCase
         , answer = []
         , authority = []
         , additional = []
@@ -660,6 +671,52 @@ data Question = Question
     }
     deriving (Eq, Ord, Show)
 {- FOURMOLU_ENABLE -}
+
+-- | Letter case of the name of a question.
+--   The bit n is set if the n-th octet of the labels is an upper case.
+--   Only ASCII letters have letter case (RFC 4343 Sec 2 and 3).
+newtype QNameCase = QNameCase Integer deriving (Eq, Show)
+
+lowerCase :: QNameCase
+lowerCase = QNameCase 0
+
+-- | Letter case of labels.
+--
+-- >>> :seti -XOverloadedStrings -XBinaryLiterals -XNumericUnderscores
+-- >>> qnameCase ["WwW", "example", "Jp"] == QNameCase 0b0100_0000_0101
+-- True
+-- >>> qnameCase [Short.pack [0x41, 0xc9, 0x5a]]
+-- QNameCase 5
+qnameCase :: [Label] -> QNameCase
+qnameCase ls = QNameCase $ foldl' setBit 0 [i | (i, w) <- zip [0 ..] $ concatMap Short.unpack ls, isAsciiUpper w]
+
+-- | Letter case of the name on the wire, up to a compression pointer.
+--   The read position is not moved.
+peekQNameCase :: Parser QNameCase
+peekQNameCase rbuf _ = save rbuf *> (QNameCase <$> go 0 (0 :: Int) 0) <* goBack rbuf
+  where
+    -- 2nd argument: octets left in the label
+    go i 0 acc = do
+        n <- getInt8 rbuf
+        if 0 < n && n < 64 then go i n acc else pure acc
+    go i n acc = do
+        w <- get8 rbuf
+        go (i + 1) (n - 1) $ if isAsciiUpper w then setBit acc i else acc
+
+-- | Labels in the letter case. The argument labels are in lower cases.
+--
+-- >>> inCase (QNameCase 0b0100_0000_0101) ["www", "example", "jp"]
+-- ["WwW","example","Jp"]
+-- >>> map Short.unpack $ inCase (QNameCase 0b11) [Short.pack [0x61, 0xe9]]
+-- [[65,233]]
+inCase :: QNameCase -> [Label] -> [Label]
+inCase (QNameCase 0) = id
+inCase (QNameCase bits) = snd . mapAccumL label 0
+  where
+    label i l = (i + Short.length l, Short.pack $ zipWith upper [i ..] $ Short.unpack l)
+    upper i w
+        | isAsciiLower w && testBit bits i = w - 0x20
+        | otherwise = w
 
 defaultQuestion :: Question
 defaultQuestion =

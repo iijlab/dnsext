@@ -24,6 +24,7 @@ module DNS.Types.Domain (
     getDomainRFC1035,
     putDomain,
     putDomainRFC1035,
+    putLabelsRFC1035,
     putMailbox,
     putMailboxRFC1035,
     getMailbox,
@@ -415,12 +416,18 @@ putPartialDomain wbuf dom = putLenShortByteString wbuf dom
 ----------------------------------------------------------------
 
 putCompressedDomain :: Domain -> Builder ()
-putCompressedDomain Domain{..} = putCompress wireLabels_
+putCompressedDomain d = putLabelsRFC1035 d (wireLabels d)
 
-putCompress :: WireLabels -> Builder ()
-putCompress dom wbuf ref = case uncons (Array.elems dom) of
-    Nothing -> put8 wbuf 0
-    Just (d, ds) -> do
+-- | Putting labels as given for a domain name.
+--   They are the labels of the domain name except for letter case.
+--   Names are compressed if possible (RFC 4343 Sec 4.1).
+putLabelsRFC1035 :: Domain -> [Label] -> Builder ()
+putLabelsRFC1035 Domain{..} = putCompress wireLabels_
+
+putCompress :: WireLabels -> [Label] -> Builder ()
+putCompress dom ls wbuf ref = case ls of
+    [] -> put8 wbuf 0
+    d : ds -> do
         mpos <- popPointer dom ref
         cur <- position wbuf
         case mpos of
@@ -429,7 +436,7 @@ putCompress dom wbuf ref = case uncons (Array.elems dom) of
                 -- Pointers are limited to 14-bits!
                 when (cur <= 0x3fff) $ pushPointer dom cur ref
                 putPartialDomain wbuf d
-                putCompress (listWireLabels ds) wbuf ref
+                putCompress (listWireLabels $ drop 1 $ Array.elems dom) ds wbuf ref
 
 putPointer :: WriteBuffer -> Int -> IO ()
 putPointer wbuf pos = putInt16 wbuf (pos .|. 0xc000)
