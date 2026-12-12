@@ -11,3 +11,4 @@
 - [ACCESS.md](ACCESS.md)：アクセス制御と TSIG
 - [LIMITS.md](LIMITS.md)：資源の上限
 - [INSECURE.md](INSECURE.md)：`--insecure` と `spoof-*`
+- [GSLB.md](GSLB.md)：GSLB（一部実装）
