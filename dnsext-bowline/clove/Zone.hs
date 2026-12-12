@@ -5,6 +5,7 @@
 module Zone (
     newZones,
     updateZone,
+    updateMeta,
     findZoneAlist,
     findZoneFor,
     toZoneAlist,
@@ -41,6 +42,7 @@ import qualified Axfr
 import Config
 import Exception
 import KeyFile
+import Meta
 import Net (unmapRange)
 import Serial
 import Site
@@ -93,9 +95,10 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
     -- configuration is fatal instead of being degraded into "unsigned".
     msigning <- withZoneName $ readSigning zcheck env zone zoneconf
     spoof <- withZoneName $ readSpoof zcheck zoneconf
-    (regions, sites) <- if null cnf_gslb_file then pure ([], []) else withZoneName $ loadSites zone cnf_gslb_file
+    (regions, method, sites) <- if null cnf_gslb_file then pure ([], ByAxfr, []) else withZoneName $ loadSites zone cnf_gslb_file
     regionKeys <-
-        withZoneName $ mapM (\r -> namedKey keys ("region " ++ regionName r ++ ": key") (toRepresentation $ regionKey r)) regions
+        withZoneName $
+            mapM (\r -> maybe (pure Nothing) (namedKey keys ("region " ++ regionName r ++ ": key") . toRepresentation) $ regionKey r) regions
     -- Only a signed zone has a serial of its own to move (design/GSLB.md).
     when (not (null cnf_gslb_file) && not cnf_signing) $
         withZoneName $
@@ -154,7 +157,12 @@ newZone zcheck env keys signedChildren zoneconf@ZoneConf{..} = do
             , zoneRRs = []
             , zoneRegionDBs = []
             , zoneSites = sites
-            , zoneRegions = [(regionName r, k) | (r, Just k) <- zip regions regionKeys]
+            , zoneMethod = method
+            , zoneRegions = [(regionName r, k) | (r, k) <- zip regions regionKeys]
+            , zoneMetaDB = Nothing
+            , zoneMeta = Nothing
+            , zoneMetaWanted = False
+            , zoneMetaTried = Nothing
             , zoneChecked = []
             , zoneStatus = noStatus
             , zoneReady = False
@@ -251,6 +259,7 @@ updateZone env rolled zoneref = do
                         , zoneDB = loadedDB
                         , zoneBatches = loadedBatches
                         , zoneRegionDBs = loadedRegionDBs
+                        , zoneMetaDB = loadedMetaDB
                         , zoneRRs = loadedRRs
                         , zoneStatus = loadedStatus
                         , zoneAnswered = now
@@ -267,6 +276,7 @@ updateZone env rolled zoneref = do
                         , zoneDB = loadedDB
                         , zoneBatches = loadedBatches
                         , zoneRegionDBs = loadedRegionDBs
+                        , zoneMetaDB = loadedMetaDB
                         , zoneRRs = loadedRRs
                         , zoneStatus = loadedStatus
                         , zoneFailing = True
@@ -303,6 +313,45 @@ updateZone env rolled zoneref = do
 currentTime :: IO EpochTime
 currentTime = fromIntegral . fromEnum <$> epochTime
 
+-- | A secondary asking its source for the meta zone of the zone, after
+--   each new serial of the zone and after a notify for the meta zone
+--   (design/GSLB.md).  One which is refused answers from the zone alone.
+updateMeta :: Env -> IORef Zone -> IO ()
+updateMeta env zoneref = do
+    z <- readIORef zoneref
+    let serial = soa_serial $ dbRD_SOA $ zoneDB z
+        upstream = case zoneSource z of
+            FromUpstream4 ip4 port -> Just (IPv4 ip4, port)
+            FromUpstream6 ip6 port -> Just (IPv6 ip6, port)
+            FromFile _ -> Nothing
+    case (zoneSigning z, upstream) of
+        (Just _, _) -> when (zoneMetaWanted z) $ do
+            say WARNING z "signing: yes, so the meta zone is not used"
+            store $ \x -> x{zoneMetaWanted = False}
+        (Nothing, Just (ip, port))
+            | zoneReady z && (zoneMetaWanted z || zoneMetaTried z /= Just serial) -> do
+                er <- trySync $ Axfr.axfrQuery env (zoneSourceKey z) ip port $ metaName $ zoneName z
+                fresh <- case either (Left . show) readMeta er of
+                    Right m
+                        | metaSerial m == serial -> do
+                            when (isNothing $ zoneMeta z) $ say NOTICE z "the meta zone is in use"
+                            pure $ Just m
+                        | otherwise -> do
+                            say DEBUG z $ "the meta zone has the serial " ++ show (metaSerial m) ++ ", not " ++ show serial
+                            pure Nothing
+                    Left e -> do
+                        -- Once, rather than after every serial of a
+                        -- source which is not a clove-axfr primary.
+                        when (isJust (zoneMeta z) || isNothing (zoneMetaTried z)) $
+                            say NOTICE z $
+                                "no meta zone, so answered from the zone alone: " ++ e
+                        pure Nothing
+                store $ \x -> x{zoneMeta = fresh, zoneMetaWanted = False, zoneMetaTried = Just serial}
+        _ -> pure ()
+  where
+    store f = atomicModifyIORef' zoneref $ \x -> (f x, ())
+    say lvl z msg = envPutLines env lvl Nothing [zoneLabel (zoneName z) ++ msg]
+
 ----------------------------------------------------------------
 
 -- | Directory holding the per-zone state, that is the serial file and
@@ -328,6 +377,7 @@ data Loaded = Loaded
     -- ^ Empty for a database just built, and the one the zone already
     --   has where the database is the one it already has.
     , loadedRegionDBs :: [(String, (DB, IORef (Maybe [[ResourceRecord]])))]
+    , loadedMetaDB :: Maybe (DB, IORef (Maybe [[ResourceRecord]]))
     , loadedRRs :: [ResourceRecord]
     , loadedStatus :: Status
     , loadedAnswered :: Bool
@@ -349,7 +399,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     -- A database just built has nothing cut up yet.
     loadedWith db rrs answered status = do
         batches <- newIORef Nothing
-        return $ Loaded db batches [] rrs status answered
+        return $ Loaded db batches [] Nothing rrs status answered
 
     zone = zoneName z
     source = zoneSource z
@@ -376,8 +426,8 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
                 db <- makeDBforSecondary (zoneCheck z) zone rrs
                 saveSerial zoneDir $ soa_serial $ fst $ dbSOA db
                 loadedWith db rrs True noStatus
-            Unchanged -> return $ Loaded (zoneDB z) (zoneBatches z) [] oldRRs noStatus True
-            Unreachable -> return $ Loaded (zoneDB z) (zoneBatches z) [] oldRRs noStatus False
+            Unchanged -> return $ Loaded (zoneDB z) (zoneBatches z) [] Nothing oldRRs noStatus True
+            Unreachable -> return $ Loaded (zoneDB z) (zoneBatches z) [] Nothing oldRRs noStatus False
 
     -- What a signed zone owes each signed zone below it which clove
     -- also serves.  Without the DS the delegation is insecure, so the
@@ -454,7 +504,7 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
     renewed (Transferred rrs) | rrs == oldRRs = Unchanged
     renewed got = got
 
-    kept status = return . Loaded (zoneDB z) (zoneBatches z) (zoneRegionDBs z) oldRRs status
+    kept status = return . Loaded (zoneDB z) (zoneBatches z) (zoneRegionDBs z) (zoneMetaDB z) oldRRs status
 
     -- Falling back on the records obtained last time when the source
     -- has nothing new, or nothing to say at all.  The flag says whether
@@ -496,11 +546,34 @@ loadSourceWithSigning env rolled z = case zoneSigning z of
         db <- build sites
         -- Every version has the serial of the default one.
         rdbs <- mapM (\r -> (\d b -> (r, (d, b))) <$> build (inRegion r sites) <*> newIORef Nothing) regions
+        -- The meta zone has the serial of the zone (design/GSLB.md).
+        mdb <-
+            if zoneMethod z /= CloveAxfr
+                then pure Nothing
+                else do
+                    ms <-
+                        sequence
+                            [ MetaSite r name (siteName s) (siteWeight s) . concatMap (getRRs True) <$> signZone True set
+                            | r <- "" : regions
+                            , (name, t) <- inRegion r sites
+                            , (s, ips) <- candidates status rrs name t
+                            , typ <- [A, AAAA]
+                            , let set = [x | x <- rrs, rrname x == name, rrtype x == typ, maybe False (`elem` ips) $ addrOf x]
+                            , not $ null set
+                            ]
+                    let ds =
+                            [ MetaDenial r name $ denialOf d name
+                            | (r, d) <- ("", db) : [(r, d) | (r, (d, _)) <- rdbs]
+                            , (name, _) <- sites
+                            ]
+                        meta = Meta (soa_serial soa) ms ds
+                    mdb <- makeDBforSecondary Unchecked (metaName zone) $ metaRecords zone soarr meta
+                    Just . (,) mdb <$> newIORef Nothing
         -- Stored only after the zone has been built successfully so
         -- that a failure does not inflate the serial.
         saveSerial zoneDir $ soa_serial soa
         unless (byMySelf source) $ saveUpstreamSerial zoneDir $ soa_serial soa0
-        (\l -> l{loadedRegionDBs = rdbs}) <$> loadedWith db rrs0 answered status
+        (\l -> l{loadedRegionDBs = rdbs, loadedMetaDB = mdb}) <$> loadedWith db rrs0 answered status
 
 -- | Refusing to sign a zone which is signed already.
 --
