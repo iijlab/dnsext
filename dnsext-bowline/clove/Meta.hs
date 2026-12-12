@@ -17,6 +17,7 @@ module Meta (
     denialOf,
     weighted,
     answerFromMeta,
+    answerWithMeta,
 ) where
 
 import qualified Data.ByteString as BS
@@ -71,14 +72,17 @@ data Meta = Meta
     , metaRanges4 :: T.IPRTable IPv4 String
     -- ^ The region of each network
     , metaRanges6 :: T.IPRTable IPv6 String
+    , metaECS :: Bool
+    -- ^ Whether the region is that of the client subnet (RFC 7871)
     }
     deriving (Eq, Show)
 
 -- | Private use types (RFC 6895 Sec 3.1).
-typeSite, typeDenial, typeRange, typeProbe :: TYPE
+typeSite, typeDenial, typeRange, typeECS, typeProbe :: TYPE
 typeSite = toTYPE 65280
 typeDenial = toTYPE 65281
 typeRange = toTYPE 65282
+typeECS = toTYPE 65283
 
 -- | A type no zone has, asked to have the zone say what it has.
 typeProbe = toTYPE 65534
@@ -109,7 +113,7 @@ metaOf dom = case toRepresentation dom of
 
 -- | The meta zone, its SOA first, with the serial of the zone.
 --
--- >>> let m = Meta (Serial 7) [MetaSite "" "www.example." "tokyo1" 3 [a "192.0.2.1"]] [MetaDenial "jp" "www.example." []] (T.fromList [("192.0.2.0/24", "jp")]) (T.fromList [("2001:db8::/32", "jp")])
+-- >>> let m = Meta (Serial 7) [MetaSite "" "www.example." "tokyo1" 3 [a "192.0.2.1"]] [MetaDenial "jp" "www.example." []] (T.fromList [("192.0.2.0/24", "jp")]) (T.fromList [("2001:db8::/32", "jp")]) True
 -- >>> readMeta (metaRecords "example." soa m) == Right m
 -- True
 metaRecords :: Domain -> ResourceRecord -> Meta -> [ResourceRecord]
@@ -121,6 +125,7 @@ metaRecords zone soarr Meta{..} =
         ++ [rr typeRange $ str r <> B.word8 4 <> B.word8 (fromIntegral $ mlen n) <> bytes (fromIPv4 $ addr n) | (n, r) <- T.toList metaRanges4]
         ++ [ rr typeRange $ str r <> B.word8 6 <> B.word8 (fromIntegral $ mlen n) <> bytes (fromIPv6b $ addr n) | (n, r) <- T.toList metaRanges6
            ]
+        ++ [rr typeECS mempty | metaECS]
   where
     bytes = mconcat . map (B.word8 . fromIntegral)
     name = metaName zone
@@ -138,7 +143,14 @@ readMeta (soarr : rest) = case fromRData $ rdata soarr of
         sites <- mapM site [o | r <- rest, rrtype r == typeSite, Just o <- [opaque r]]
         denials <- mapM denial [o | r <- rest, rrtype r == typeDenial, Just o <- [opaque r]]
         ranges <- mapM range [o | r <- rest, rrtype r == typeRange, Just o <- [opaque r]]
-        Right $ Meta (soa_serial soa) sites denials (T.fromList [x | Left x <- ranges]) (T.fromList [x | Right x <- ranges])
+        Right $
+            Meta
+                (soa_serial soa)
+                sites
+                denials
+                (T.fromList [x | Left x <- ranges])
+                (T.fromList [x | Right x <- ranges])
+                (any ((== typeECS) . rrtype) rest)
   where
     opaque r = (\(RD_Unknown _ o) -> Opaque.toByteString o) <$> fromRData (rdata r)
     site bs0 = do
@@ -175,7 +187,7 @@ readMeta (soarr : rest) = case fromRData $ rdata soarr of
 
 -- | The region of a client, empty for the default one.
 --
--- >>> let m = Meta (Serial 7) [] [] (T.fromList [("192.0.2.0/24", "jp")]) T.empty
+-- >>> let m = Meta (Serial 7) [] [] (T.fromList [("192.0.2.0/24", "jp")]) T.empty False
 -- >>> map (regionOf m) ["192.0.2.1", "198.51.100.1", "::ffff:192.0.2.1", "2001:db8::1"]
 -- ["jp","","jp",""]
 regionOf :: Meta -> IP -> String
@@ -211,6 +223,37 @@ weighted [(x, _)] _ = Just x
 weighted ((x, w) : xs) n
     | n < w = Just x
     | otherwise = weighted xs (n - w)
+
+-- | The answer from the meta zone to a query from a client, with the
+--   client subnet where the meta zone says to (RFC 7871).  The
+--   function is given how to draw a number below a sum of weights.
+--   'Nothing' when the zone answers the query by itself.
+answerWithMeta :: Meta -> Maybe IP -> DB -> DNSMessage -> (Int -> IO Int) -> IO (Maybe DNSMessage)
+answerWithMeta meta client db query draw
+    | not (metaECS meta) = answerFromMeta meta byClient db query draw
+    | otherwise = case subnets of
+        [] -> answerFromMeta meta byClient db query draw
+        OD_ClientSubnet src _ ip : _ -> do
+            -- RFC 7871 Sec 7.2.1: SOURCE PREFIX-LENGTH 0 says nothing
+            -- of the client.
+            let region = if src > 0 then regionOf meta ip else byClient
+            m <- answerFromMeta meta region db query draw
+            pure $ Just $ case m of
+                Just r | not (null $ answer r) -> scoped src ip src r
+                -- RFC 7871 Sec 7.4: a negative answer is for everybody.
+                Just r -> scoped src ip 0 r
+                Nothing -> scoped src ip 0 $ getAnswer db query
+        -- RFC 7871 Sec 6 and Sec 7.2.1
+        _ -> pure $ Just (getAnswer db query){answer = [], authority = [], additional = [], rcode = FormatErr}
+  where
+    byClient = maybe "" (regionOf meta) client
+    subnets = case ednsHeader query of
+        EDNSheader e -> [o | od <- ednsOptions e, Just o <- [fromOData od]]
+        _ -> []
+    -- RFC 7871 Sec 7.2.1: FAMILY, SOURCE PREFIX-LENGTH and ADDRESS as asked.
+    scoped src ip scope r = case ednsHeader r of
+        EDNSheader e -> r{ednsHeader = EDNSheader e{ednsOptions = [toOData $ OD_ClientSubnet src scope ip]}}
+        _ -> r
 
 -- | The answer to a query for the A or AAAA of a target, from the meta
 --   zone, in a region.  The function is given how to draw a number
