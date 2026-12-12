@@ -73,6 +73,7 @@ data ZoneConf = ZoneConf
     , cnf_source                :: String
     , cnf_source_port           :: PortNumber
     , cnf_source_key            :: String
+    , cnf_gslb_file             :: FilePath
     , cnf_signing               :: Bool
     , cnf_nsec3                 :: Bool
     , cnf_ksk_algo              :: String
@@ -139,6 +140,7 @@ defaultZoneConf =
         , cnf_source                = "example.zone"
         , cnf_source_port           = 53
         , cnf_source_key            = ""
+        , cnf_gslb_file             = ""
         , cnf_nsec3                 = True
         , cnf_ksk_algo              = "ED25519"
         , cnf_ksk_size              = 0
@@ -221,6 +223,7 @@ makeZoneConf def conf = do
     cnf_source                <- get "source"                cnf_source
     cnf_source_port           <- get "source-port"           cnf_source_port
     cnf_source_key            <- get "source-key"            cnf_source_key
+    cnf_gslb_file             <- get "gslb-file"             cnf_gslb_file
     cnf_signer                <- get "signer"                cnf_signer
     cnf_spoof_nxdomain        <- get "spoof-nxdomain"        cnf_spoof_nxdomain
     cnf_spoof_answer          <- get "spoof-answer"          cnf_spoof_answer

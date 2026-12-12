@@ -161,6 +161,7 @@ executable clove
                       Net
                       Notify
                       Serial
+                      Site
                       TSIGKeys
                       Types
                       Zone
