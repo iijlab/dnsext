@@ -484,7 +484,7 @@ syncZone env zoneref = do
 -- >>> soaInterval 3600
 -- 3600
 soaInterval :: Seconds -> Int
-soaInterval = fromIntegral
+soaInterval = max 10 . fromIntegral
 
 notifyWithZone :: Env -> IORef Zone -> IO ()
 notifyWithZone env zoneref = do
