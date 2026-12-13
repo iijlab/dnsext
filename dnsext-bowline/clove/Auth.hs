@@ -41,6 +41,41 @@ currentTime = fromIntegral . fromEnum <$> epochTime
 peerOf :: SockAddr -> String
 peerOf sa = maybe (show sa) (show . fst) $ fromSockAddr sa
 
+-- | Serving the queries which come over one transport.  A connection
+--   is not served any further after answering a query has failed: a
+--   reply may have been left half written on it.
+--
+-- >>> :set -XOverloadedStrings
+-- >>> import qualified Control.Exception as E
+-- >>> import Network.Socket (SockAddr (..))
+-- >>> let env = Env $ \_ _ _ -> return ()
+-- >>> keys <- loadTSIGKeys env "/nonexistent"
+-- >>> let query = encode $ makeQuery 1 $ Question "example." A IN
+-- >>> :{
+-- let served overConnection = do
+--         n <- newIORef (0 :: Int)
+--         let recv = do
+--                 i <- atomicModifyIORef' n $ \i -> (i + 1, i + 1)
+--                 if i > 2 then E.throwIO E.ThreadKilled else return (query, SockAddrInet 53 0)
+--             proto =
+--                 Proto
+--                     { recvQuery = recv
+--                     , sendReply = \_ _ -> E.throwIO $ userError "send"
+--                     , allowAXFR = \_ _ _ _ -> return TransferRefused
+--                     , protoName = "test"
+--                     , recvErrorFatal = overConnection
+--                     , replyLimit = const Nothing
+--                     , duringTransfer = id
+--                     , transferSlot = return Nothing
+--                     }
+--         server env keys proto [] `E.catch` \(E.SomeAsyncException _) -> return ()
+--         readIORef n
+-- :}
+--
+-- >>> served True
+-- 1
+-- >>> served False
+-- 3
 server :: Env -> TSIGKeys -> Proto -> ZoneAlist -> IO ()
 server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
   where
@@ -68,7 +103,7 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
             Right query -> do
                 -- Failing to answer one query must never take the
                 -- server down either.
-                more <- handleLogErr env WARNING True $ go query
+                more <- handleLogErr env WARNING (not recvErrorFatal) $ go query
                 when more $ loop 0
     -- Returns whether there is any point in reading another message.
     go (bs, sa) =
