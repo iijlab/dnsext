@@ -11,6 +11,7 @@ import DNS.Types.Encode
 
 import Control.Concurrent (threadDelay)
 import Control.Monad (when)
+import Data.Bits (testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
@@ -188,7 +189,12 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
 -- >>> formErrByQDCOUNT (BS.take 11 (header 0x01 0))
 -- Nothing
 formErrByQDCOUNT :: ByteString -> Maybe ByteString
-formErrByQDCOUNT _ = Nothing
+formErrByQDCOUNT bs
+    | BS.length bs < 12 || testBit flags1 7 || qdcount == 1 = Nothing
+    | otherwise = Just $ BS.pack $ [BS.index bs 0, BS.index bs 1, 0x80 .|. (flags1 .&. 0x79), 0x01] ++ replicate 8 0
+  where
+    flags1 = BS.index bs 2
+    qdcount = fromIntegral (BS.index bs 4) * 256 + fromIntegral (BS.index bs 5) :: Int
 
 response :: Proto -> Seal -> ZoneAlist -> SockAddr -> DNSMessage -> Domain -> IO ()
 response Proto{..} seal zoneAlist sa query dom = case findZoneFor (qtype $ question query) dom zoneAlist of -- isSubDomainOf
