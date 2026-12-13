@@ -103,7 +103,7 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
             Right query -> do
                 -- Failing to answer one query must never take the
                 -- server down either.
-                more <- handleLogErr env WARNING True $ go query
+                more <- handleLogErr env WARNING (not recvErrorFatal) $ go query
                 when more $ loop 0
     -- Returns whether there is any point in reading another message.
     go (bs, sa) =

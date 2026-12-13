@@ -218,7 +218,8 @@ data Proto = Proto
     , recvErrorFatal :: Bool
     -- ^ Whether a failing 'recvQuery' means that nothing more can ever
     --   be received.  True for a connection, False for a datagram
-    --   socket, which stays usable after an error.
+    --   socket, which stays usable after an error.  A connection is also
+    --   given up after a failure in answering.
     , replyLimit :: DNSMessage -> Maybe Int
     -- ^ Largest reply which may be sent in answer to this query, if the
     --   transport limits it at all.
