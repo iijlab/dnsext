@@ -66,7 +66,8 @@ countTSIGKeys = M.size . keysByName
 --   peer signing two messages inside one second is not turned away.
 --
 --   The table holds one entry for each key clove was given and each
---   address which sent a message passing the check of that key.
+--   address which sent a message passing the check of that key, until
+--   the largest Fudge has passed.
 --
 -- >>> keys <- TSIGKeys M.empty <$> newIORef M.empty
 -- >>> let peerA = Just (read "192.0.2.1"); peerB = Just (read "192.0.2.2")
@@ -81,11 +82,16 @@ countTSIGKeys = M.size . keysByName
 -- >>> M.size <$> readIORef (timesTaken keys)
 -- 1
 takeTSIGTime :: TSIGKeys -> Domain -> Maybe IP -> Word64 -> Word64 -> IO Bool
-takeTSIGTime TSIGKeys{..} name peer signed _now = atomicModifyIORef' timesTaken taking
+takeTSIGTime TSIGKeys{..} name peer signed now = atomicModifyIORef' timesTaken taking
   where
-    taking taken = case M.lookup (name, peer) taken of
-        Just before | signed < before -> (taken, False)
-        _ -> (M.insert (name, peer) signed taken, True)
+    taking taken = case M.lookup (name, peer) kept of
+        Just before | signed < before -> (kept, False)
+        _ -> (M.insert (name, peer) signed kept, True)
+      where
+        kept = M.filter (\t -> t + maxFudge >= now) taken
+    -- Fudge is 16 bits: a message from before an entry older than this
+    -- fails the time check anyway.
+    maxFudge = 65535
 
 ----------------------------------------------------------------
 
