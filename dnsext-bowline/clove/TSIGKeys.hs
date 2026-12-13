@@ -15,6 +15,7 @@ import Data.Bits ((.&.))
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as C8
 import Data.IORef
+import Data.IP (IP)
 import Data.List (nub, (\\))
 import Data.Map (Map)
 import qualified Data.Map as M
@@ -65,8 +66,17 @@ countTSIGKeys = M.size . keysByName
 --
 --   The table holds one entry for each key clove was given, since a name
 --   which is not one of those never gets this far.
-takeTSIGTime :: TSIGKeys -> Domain -> Word64 -> IO Bool
-takeTSIGTime TSIGKeys{..} name signed = atomicModifyIORef' timesTaken taking
+--
+-- >>> keys <- TSIGKeys M.empty <$> newIORef M.empty
+-- >>> let peerA = Just (read "192.0.2.1"); peerB = Just (read "192.0.2.2")
+-- >>> takeTSIGTime keys "key.example." peerA 100
+-- True
+-- >>> takeTSIGTime keys "key.example." peerB 99
+-- True
+-- >>> takeTSIGTime keys "key.example." peerA 99
+-- False
+takeTSIGTime :: TSIGKeys -> Domain -> Maybe IP -> Word64 -> IO Bool
+takeTSIGTime TSIGKeys{..} name _peer signed = atomicModifyIORef' timesTaken taking
   where
     taking taken = case M.lookup name taken of
         Just before | signed < before -> (taken, False)
