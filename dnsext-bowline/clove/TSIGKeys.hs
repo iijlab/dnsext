@@ -15,6 +15,7 @@ import Data.Bits ((.&.))
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as C8
 import Data.IORef
+import Data.IP (IP)
 import Data.List (nub, (\\))
 import Data.Map (Map)
 import qualified Data.Map as M
@@ -35,14 +36,15 @@ import Types
 ----------------------------------------------------------------
 
 -- | The keys clove holds, by the name their peers call them, with a
---   note of the last time a message was taken under each of them.
+--   note of the last time a message was taken under each of them from
+--   each peer address.
 --
---   One note for the whole server: a key is used over UDP and over TCP
---   alike, and a message put back on either is the same message put
---   back.
+--   One note for each key and peer address: a key may be shared by
+--   several secondaries, each with a clock of its own.  UDP and TCP are
+--   not told apart.
 data TSIGKeys = TSIGKeys
     { keysByName :: Map Domain TSIGKey
-    , timesTaken :: IORef (Map Domain Word64)
+    , timesTaken :: IORef (Map (Domain, Maybe IP) Word64)
     }
 
 -- | Finding a key by name.
@@ -63,14 +65,33 @@ countTSIGKeys = M.size . keysByName
 --   is put back before anything newer has been seen goes through, and a
 --   peer signing two messages inside one second is not turned away.
 --
---   The table holds one entry for each key clove was given, since a name
---   which is not one of those never gets this far.
-takeTSIGTime :: TSIGKeys -> Domain -> Word64 -> IO Bool
-takeTSIGTime TSIGKeys{..} name signed = atomicModifyIORef' timesTaken taking
+--   The table holds one entry for each key clove was given and each
+--   address which sent a message passing the check of that key, until
+--   the largest Fudge has passed.
+--
+-- >>> keys <- TSIGKeys M.empty <$> newIORef M.empty
+-- >>> let peerA = Just (read "192.0.2.1"); peerB = Just (read "192.0.2.2")
+-- >>> takeTSIGTime keys "key.example." peerA 100 100
+-- True
+-- >>> takeTSIGTime keys "key.example." peerB 99 100
+-- True
+-- >>> takeTSIGTime keys "key.example." peerA 99 100
+-- False
+-- >>> takeTSIGTime keys "key.example." peerB 70000 70000
+-- True
+-- >>> M.size <$> readIORef (timesTaken keys)
+-- 1
+takeTSIGTime :: TSIGKeys -> Domain -> Maybe IP -> Word64 -> Word64 -> IO Bool
+takeTSIGTime TSIGKeys{..} name peer signed now = atomicModifyIORef' timesTaken taking
   where
-    taking taken = case M.lookup name taken of
-        Just before | signed < before -> (taken, False)
-        _ -> (M.insert name signed taken, True)
+    taking taken = case M.lookup (name, peer) kept of
+        Just before | signed < before -> (kept, False)
+        _ -> (M.insert (name, peer) signed kept, True)
+      where
+        kept = M.filter (\t -> t + maxFudge >= now) taken
+    -- Fudge is 16 bits: a message from before an entry older than this
+    -- fails the time check anyway.
+    maxFudge = 65535
 
 ----------------------------------------------------------------
 
