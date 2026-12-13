@@ -11,6 +11,7 @@ import DNS.Types.Encode
 
 import Control.Concurrent (threadDelay)
 import Control.Monad (when)
+import Data.Bits (testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.IORef
@@ -113,7 +114,8 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
                     DEBUG
                     Nothing
                     ["undecodable message from " ++ peerOf sa ++ "/" ++ protoName ++ ": " ++ show e]
-                -- No reply: 'decode' is all or nothing, so we do not
+                mapM_ (sendReply sa) $ formErrByQDCOUNT bs
+                -- No other reply: 'decode' is all or nothing, so we do not
                 -- have an identifier to answer FORMERR under.  Leaving
                 -- a connection open after that only has the peer wait
                 -- for the idle timeout, so it ends here.
@@ -171,6 +173,28 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
                                                 sendReply sa $ seal $ refusal query
                                     else response proto seal zoneAlist sa query dom
                             _ -> sendReply sa $ seal $ notImplemented query
+
+-- | FORMERR for a query whose QDCOUNT is not 1, made from its header
+--   since it does not decode (RFC 9619 Sec 4, RFC 7873 Sec 5.4).
+--
+-- >>> let header b2 qd = BS.pack [0x12, 0x34, b2, 0x00, 0, qd, 0, 0, 0, 0, 0, 0]
+-- >>> BS.unpack <$> formErrByQDCOUNT (header 0x01 0)
+-- Just [18,52,129,1,0,0,0,0,0,0,0,0]
+-- >>> BS.unpack <$> formErrByQDCOUNT (header 0x01 2)
+-- Just [18,52,129,1,0,0,0,0,0,0,0,0]
+-- >>> formErrByQDCOUNT (header 0x01 1)
+-- Nothing
+-- >>> formErrByQDCOUNT (header 0x81 0)
+-- Nothing
+-- >>> formErrByQDCOUNT (BS.take 11 (header 0x01 0))
+-- Nothing
+formErrByQDCOUNT :: ByteString -> Maybe ByteString
+formErrByQDCOUNT bs
+    | BS.length bs < 12 || testBit flags1 7 || qdcount == 1 = Nothing
+    | otherwise = Just $ BS.pack $ [BS.index bs 0, BS.index bs 1, 0x80 .|. (flags1 .&. 0x79), 0x01] ++ replicate 8 0
+  where
+    flags1 = BS.index bs 2
+    qdcount = fromIntegral (BS.index bs 4) * 256 + fromIntegral (BS.index bs 5) :: Int
 
 response :: Proto -> Seal -> ZoneAlist -> SockAddr -> DNSMessage -> Domain -> IO ()
 response Proto{..} seal zoneAlist sa query dom = case findZoneFor (qtype $ question query) dom zoneAlist of -- isSubDomainOf
