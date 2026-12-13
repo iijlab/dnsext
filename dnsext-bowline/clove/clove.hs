@@ -451,8 +451,8 @@ syncZone env zoneref = do
                 -- failed is the retry interval, which is the shorter of
                 -- the two and is there to get the zone back sooner.
                 | zoneFailing = Just retry
-                | otherwise = Just $ fromIntegral $ soa_refresh $ dbRD_SOA zoneDB
-            retry = fromIntegral $ soa_retry $ dbRD_SOA zoneDB
+                | otherwise = Just $ soaInterval $ soa_refresh $ dbRD_SOA zoneDB
+            retry = soaInterval $ soa_retry $ dbRD_SOA zoneDB
             -- Key rollover.  A signed zone has to wake up for this even
             -- when its source never changes.
             rollover = signingZSKRollover <$> zoneSigning
@@ -475,6 +475,16 @@ syncZone env zoneref = do
                     rolloverZSK (zoneDirectory zoneName) signingZSKRollover signingZSKConfig
         -- reading zone source, and telling the secondaries about it
         load rolled
+
+-- | Refresh or retry interval of an SOA, in seconds.  RFC 1035
+--   Sec 3.3.13 sets no lower bound, so clove chooses 10 seconds.
+--
+-- >>> soaInterval 0
+-- 10
+-- >>> soaInterval 3600
+-- 3600
+soaInterval :: Seconds -> Int
+soaInterval = max 10 . fromIntegral
 
 notifyWithZone :: Env -> IORef Zone -> IO ()
 notifyWithZone env zoneref = do
