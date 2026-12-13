@@ -70,14 +70,18 @@ countTSIGKeys = M.size . keysByName
 --
 -- >>> keys <- TSIGKeys M.empty <$> newIORef M.empty
 -- >>> let peerA = Just (read "192.0.2.1"); peerB = Just (read "192.0.2.2")
--- >>> takeTSIGTime keys "key.example." peerA 100
+-- >>> takeTSIGTime keys "key.example." peerA 100 100
 -- True
--- >>> takeTSIGTime keys "key.example." peerB 99
+-- >>> takeTSIGTime keys "key.example." peerB 99 100
 -- True
--- >>> takeTSIGTime keys "key.example." peerA 99
+-- >>> takeTSIGTime keys "key.example." peerA 99 100
 -- False
-takeTSIGTime :: TSIGKeys -> Domain -> Maybe IP -> Word64 -> IO Bool
-takeTSIGTime TSIGKeys{..} name peer signed = atomicModifyIORef' timesTaken taking
+-- >>> takeTSIGTime keys "key.example." peerB 70000 70000
+-- True
+-- >>> M.size <$> readIORef (timesTaken keys)
+-- 1
+takeTSIGTime :: TSIGKeys -> Domain -> Maybe IP -> Word64 -> Word64 -> IO Bool
+takeTSIGTime TSIGKeys{..} name peer signed _now = atomicModifyIORef' timesTaken taking
   where
     taking taken = case M.lookup (name, peer) taken of
         Just before | signed < before -> (taken, False)

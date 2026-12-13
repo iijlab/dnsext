@@ -323,7 +323,7 @@ checkTSIG Env{..} keys proto@Proto{..} sa whole msg
                     | Just key <- held name -> do
                         -- Sec 5.2.3: and it must not be a message from
                         -- before the last one taken under this key.
-                        fresh <- takeTSIGTime keys name (fst <$> fromSockAddr sa) (tsig_time_signed rd)
+                        fresh <- takeTSIGTime keys name (fst <$> fromSockAddr sa) (tsig_time_signed rd) (fromIntegral now)
                         if fresh
                             then return $ Right $ SignedWith key mac now
                             else
