@@ -71,17 +71,24 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
-    dispatch _qctl (Left e) _                       = return (Left e)
-    dispatch  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) mayNoEDNS
-        | casesResp q ident msg (\_ -> True) False  = tcpResolver1 ri q qctl
-        | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
-        | trunCation (flags msg)                    = tcpResolver1 ri q qctl
-        | otherwise                                 = return (Right rply)
-      where
-        askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
-        dok = extDO (qctlEdns qctl) == FlagSet
-        qctl' = ednsEnabled FlagClear <> qctl
-        formErrNoEDNS = rcode msg == FormatErr && ednsHeader msg == NoEDNS
+    dispatch qctl er mayNoEDNS = casesUDP q qctl er (tcpResolver1 ri q qctl) mayNoEDNS return
+{- FOURMOLU_ENABLE -}
+
+{- FOURMOLU_DISABLE -}
+-- | Cases of the result of a UDP query:
+--   failing, asking again over TCP, asking again without EDNS, or accepting the response.
+casesUDP :: Question -> QueryControls -> Either DNSError (Identifier, Reply) -> a -> Maybe (QueryControls -> a) -> (Either DNSError Reply -> a) -> a
+casesUDP _ _qctl (Left e) _ _ done              = done (Left e)
+casesUDP q  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) tcp mayNoEDNS done
+    | casesResp q ident msg (\_ -> True) False  = tcp
+    | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
+    | trunCation (flags msg)                    = tcp
+    | otherwise                                 = done (Right rply)
+  where
+    askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
+    dok = extDO (qctlEdns qctl) == FlagSet
+    qctl' = ednsEnabled FlagClear <> qctl
+    formErrNoEDNS = rcode msg == FormatErr && ednsHeader msg == NoEDNS
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
