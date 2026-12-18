@@ -14,6 +14,7 @@ import System.Timeout (timeout)
 -- dnsext-types
 import DNS.Types
 import DNS.Types.Decode
+import DNS.Types.Encode
 
 -- dnsext-utils
 import qualified DNS.Log as Log
@@ -61,27 +62,47 @@ timeoutDNS' tag micro action = maybe (throwIO $ DNSErrorInfo TimeoutExpired tag)
 {- FOURMOLU_DISABLE -}
 -- | A resolver using UDP and TCP.
 --   fallback once for NoEDNS case
-udpTcpResolver1 :: OneshotResolver
-udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
+--   The name of the question is sent in the letter case of the first argument.
+--   The second argument tells whether to ask again over TCP for a UDP response,
+--   in addition to the truncated one and the one which does not match the query.
+udpTcpResolver1 :: QNameCase -> (Question -> DNSMessage -> Bool) -> OneshotResolver
+udpTcpResolver1 qcase askTCP ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = timeout' $ do
     WStats.setThreadId ractionBlockingStat =<< myThreadId
-    er1 <- udpGetResponse1 ri q qctl0
+    er1 <- udpGetResponse1 qcase ri q qctl0
     dispatch qctl0 er1 $ Just $ \qctl1 -> do
-        er2 <- udpGetResponse1 ri q qctl1
+        er2 <- udpGetResponse1 qcase ri q qctl1
         dispatch qctl1 er2 Nothing
   where
     ~qtag = queryTag q (nameTag ri "UDP-TCP") qctl0
     timeout' = timeoutDNS' ("iter.udpTcpResolver1: " ++ qtag) ractionTimeoutTime
-    dispatch _qctl (Left e) _                       = return (Left e)
-    dispatch  qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) mayNoEDNS
-        | casesResp q ident msg (\_ -> True) False  = tcpResolver1 ri q qctl
-        | Just noEDNS <- mayNoEDNS, askNoEDNS       = noEDNS qctl'
-        | trunCation (flags msg)                    = tcpResolver1 ri q qctl
-        | otherwise                                 = return (Right rply)
-      where
-        askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
-        dok = extDO (qctlEdns qctl) == FlagSet
-        qctl' = ednsEnabled FlagClear <> qctl
-        formErrNoEDNS = rcode msg == FormatErr && ednsHeader msg == NoEDNS
+    dispatch qctl er mayNoEDNS = casesUDP askTCP q qctl er (tcpResolver1 qcase ri q qctl) mayNoEDNS return
+{- FOURMOLU_ENABLE -}
+
+{- FOURMOLU_DISABLE -}
+-- | Cases of the result of a UDP query:
+--   failing, asking again over TCP, asking again without EDNS, or accepting the response.
+--   The first argument is the condition given to 'udpTcpResolver1'.
+--
+-- >>> :seti -XOverloadedStrings
+-- >>> q = Question "example." A IN
+-- >>> resp = defaultResponse{question = q}
+-- >>> formErr = resp{rcode = FormatErr, ednsHeader = NoEDNS}
+-- >>> reply msg = Right (0, Reply (NameTag "192.0.2.1" 53 "UDP") msg 0 0)
+-- >>> cases askTCP er = casesUDP askTCP q mempty er "TCP" (Just $ const "NoEDNS") (either (const "fail") (const "accept"))
+-- >>> [cases askTCP er | askTCP <- [\_ _ -> False, \_ _ -> True], er <- [Left TimeoutExpired, reply resp, reply formErr]] :: [String]
+-- ["fail","accept","NoEDNS","fail","TCP","TCP"]
+casesUDP :: (Question -> DNSMessage -> Bool) -> Question -> QueryControls -> Either DNSError (Identifier, Reply) -> a -> Maybe (QueryControls -> a) -> (Either DNSError Reply -> a) -> a
+casesUDP _ _ _qctl (Left e) _ _ done                     = done (Left e)
+casesUDP askTCP q qctl (Right (ident, rply@Reply{replyDNSMessage = msg})) tcp mayNoEDNS done
+    | casesResp q ident msg (\_ -> True) (askTCP q msg)  = tcp
+    | Just noEDNS <- mayNoEDNS, askNoEDNS                = noEDNS qctl'
+    | trunCation (flags msg)                             = tcp
+    | otherwise                                          = done (Right rply)
+  where
+    askNoEDNS = not dok && qctl' /= qctl && formErrNoEDNS
+    dok = extDO (qctlEdns qctl) == FlagSet
+    qctl' = ednsEnabled FlagClear <> qctl
+    formErrNoEDNS = rcode msg == FormatErr && ednsHeader msg == NoEDNS
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
@@ -91,9 +112,9 @@ udpTcpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = time
 --   - ignoring rinfoUDPRetry
 --   - no fallback for NoEDNS case
 udpGetResponse1
-    :: ResolveInfo -> Question -> QueryControls
+    :: QNameCase -> ResolveInfo -> Question -> QueryControls
     -> IO (Either DNSError (Identifier, Reply))
-udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = tryDNS qtag $ do
+udpGetResponse1 qcase ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0 = tryDNS qtag $ do
     logNoShort qtag
     go qctl0
   where
@@ -113,7 +134,7 @@ udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0
         sendQueryRecvAnswer ident qctl send recv
 
     sendQueryRecvAnswer ident qctl send recv = do
-        let qry = encodeQuery ident q qctl
+        let qry = encodeQueryInCase qcase ident q qctl
         _ <- send qry
         let tx = BS.length qry
         (,) ident <$> recvAnswer recv tx
@@ -160,7 +181,7 @@ udpGetResponse1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl0
 --   - raise on mismatch responses
 udpResolver1 :: OneshotResolver
 udpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}, ..} q qctl0 = do
-    udpGetResponse1 ri q qctl0 >>= either (return . Left) go
+    udpGetResponse1 lowerCase ri q qctl0 >>= either (return . Left) go
   where
     errLogs e s = ["udpResolver1: mismatch error: " ++ "e=" ++ show e ++ ", ip=" ++ show rinfoIP, s]
     go (ident, rply@Reply{replyDNSMessage = msg}) = do
@@ -170,14 +191,14 @@ udpResolver1 ri@ResolveInfo{rinfoActions = ResolveActions{..}, ..} q qctl0 = do
 
 {- FOURMOLU_DISABLE -}
 -- | A resolver using TCP.
-tcpResolver1 :: OneshotResolver
-tcpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl =
+tcpResolver1 :: QNameCase -> OneshotResolver
+tcpResolver1 qcase ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl =
     -- Using a fresh connection
     bracket open close_ $ \sock -> do
         ractionSetSockOpt sock
         let send bs = sendVC (\xs -> sblockingIO sock "sendTCP" $ sendTCP sock xs) bs
             recv = recvVC rinfoVCLimit $ sblockingIO sock "recvTCP" $ recvTCP sock
-        vcResolver1 tag send recv ri q qctl
+        vcResolver1 qcase tag send recv ri q qctl
   where
     tag = nameTag ri "TCP"
     blockingIO n = raBlockingIO ra ("tcp-rslv." ++ n ++ ": " ++ fromNameTag tag)
@@ -188,8 +209,8 @@ tcpResolver1 ri@ResolveInfo{rinfoActions = ra@ResolveActions{..}, ..} q qctl =
 {- FOURMOLU_ENABLE -}
 
 -- | Generic resolver for virtual circuit.
-vcResolver1 :: NameTag -> (BS -> IO ()) -> IO BS -> OneshotResolver
-vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = do
+vcResolver1 :: QNameCase -> NameTag -> (BS -> IO ()) -> IO BS -> OneshotResolver
+vcResolver1 qcase tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0 = do
     logNoShort qtag
     tryDNS qtag (go qctl0)
   where
@@ -200,7 +221,7 @@ vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0
     sendQueryRecvAnswer qctl = do
         -- Using a fresh identifier.
         ident <- ractionGenId
-        let qry = encodeQuery ident q qctl
+        let qry = encodeQueryInCase qcase ident q qctl
         _ <- send qry
         let tx = BS.length qry
         res <- recvAnswer ident tx
@@ -221,6 +242,10 @@ vcResolver1 tag send recv ResolveInfo{rinfoActions = ResolveActions{..}} q qctl0
                             , replyTxBytes = tx
                             , replyRxBytes = BS.length bs
                             }
+
+-- | Encoding a query whose question name is in the given letter case.
+encodeQueryInCase :: QNameCase -> Identifier -> Question -> QueryControls -> BS
+encodeQueryInCase qcase ident q qctl = encode (modifyQuery qctl $ makeQuery ident q){questionCase = qcase}
 
 withSockBucket :: Socket -> (Int -> IO a) -> IO a
 withSockBucket sock k = do
