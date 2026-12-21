@@ -108,6 +108,7 @@ data Options = Options
     --   configuration file can turn it on by itself.
     , optConfFile :: FilePath
     }
+    deriving (Show)
 
 zoneCheckOf :: Bool -> ZoneCheck
 zoneCheckOf insecure
@@ -117,13 +118,34 @@ zoneCheckOf insecure
 getOptions :: IO Options
 getOptions = do
     args <- getArgs
-    case args of
-        ["--insecure", conffile] -> return $ Options True conffile
-        [conffile, "--insecure"] -> return $ Options True conffile
-        [conffile] | not ("-" `isPrefixOf` conffile) -> return $ Options False conffile
-        _ -> do
-            name <- getProgName
-            die $ "usage: " ++ name ++ " [--insecure] <config file>"
+    name <- getProgName
+    case parseArgs args of
+        Just (False, opts) -> return opts
+        Just (True, opts) -> do
+            hPutStrLn stderr $ name ++ ": use \"" ++ name ++ " run\"; the form without \"run\" will be removed"
+            return opts
+        Nothing -> die $ "usage: " ++ name ++ " run [--insecure] <config file>"
+
+-- | The command line, and whether it is the old form without @run@,
+--   which is still taken for a while.
+--
+-- >>> parseArgs ["run", "clove.conf"]
+-- Just (False,Options {optInsecure = False, optConfFile = "clove.conf"})
+-- >>> parseArgs ["run", "--insecure", "clove.conf"]
+-- Just (False,Options {optInsecure = True, optConfFile = "clove.conf"})
+-- >>> parseArgs ["clove.conf"]
+-- Just (True,Options {optInsecure = False, optConfFile = "clove.conf"})
+-- >>> parseArgs ["run"]
+-- Nothing
+parseArgs :: [String] -> Maybe (Bool, Options)
+parseArgs ("run" : args) = (,) False <$> runArgs args
+parseArgs args = (,) True <$> runArgs args
+
+runArgs :: [String] -> Maybe Options
+runArgs ["--insecure", conffile] = Just $ Options True conffile
+runArgs [conffile, "--insecure"] = Just $ Options True conffile
+runArgs [conffile] | not ("-" `isPrefixOf` conffile) = Just $ Options False conffile
+runArgs _ = Nothing
 
 -- | Reporting a failure as one line rather than as an uncaught
 --   exception with a backtrace.  This covers the whole of 'main', not
