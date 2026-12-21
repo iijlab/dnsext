@@ -211,7 +211,9 @@ takeSlot (Slots var) = atomically $ do
 type Seal = DNSMessage -> ByteString
 
 data Proto = Proto
-    { recvQuery :: IO (ByteString, SockAddr)
+    { recvQuery :: IO (Maybe (ByteString, SockAddr))
+    -- ^ 'Nothing' when the peer has closed the connection between
+    --   messages.
     , sendReply :: SockAddr -> ByteString -> IO ()
     , allowAXFR :: SockAddr -> Sender -> DNSMessage -> ZoneAlist -> IO Transfer
     , protoName :: String

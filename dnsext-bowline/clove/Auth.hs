@@ -57,7 +57,7 @@ peerOf sa = maybe (show sa) (show . fst) $ fromSockAddr sa
 --         n <- newIORef (0 :: Int)
 --         let recv = do
 --                 i <- atomicModifyIORef' n $ \i -> (i + 1, i + 1)
---                 if i > 2 then E.throwIO E.ThreadKilled else return (query, SockAddrInet 53 0)
+--                 if i > 2 then E.throwIO E.ThreadKilled else return $ Just (query, SockAddrInet 53 0)
 --             proto =
 --                 Proto
 --                     { recvQuery = recv
@@ -101,7 +101,8 @@ server env@Env{..} keys proto@Proto{..} zoneAlist = loop 0
                     logSomeErr env WARNING se
                     threadDelay recvRetryDelay
                     loop (nerr + 1)
-            Right query -> do
+            Right Nothing -> return ()
+            Right (Just query) -> do
                 -- Failing to answer one query must never take the
                 -- server down either.
                 more <- handleLogErr env WARNING (not recvErrorFatal) $ go query
