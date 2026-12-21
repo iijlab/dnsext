@@ -175,7 +175,7 @@ udpServer env keys zoneAlist s = Auth.server env keys proto zoneAlist
   where
     proto =
         Proto
-            { recvQuery = NSB.recvFrom s 2048
+            { recvQuery = Just <$> NSB.recvFrom s 2048
             , sendReply = \sa bs -> void $ NSB.sendTo s bs sa
             , allowAXFR = \_ _ _ _ -> return TransferRefused
             , protoName = "UDP"
@@ -312,11 +312,14 @@ tcpServer env keys zoneAlist port TCPConf{..} addr =
                     Proto
                         { recvQuery = do
                             rest <- readIORef ahead
-                            (bs, rest') <- recvMessage tcpMessageLimit s rest
-                            writeIORef ahead rest'
-                            T.tickle alive
-                            sa <- getPeerName s
-                            return (bs, sa)
+                            mr <- recvMessage tcpMessageLimit s rest
+                            case mr of
+                                Nothing -> return Nothing
+                                Just (bs, rest') -> do
+                                    writeIORef ahead rest'
+                                    T.tickle alive
+                                    sa <- getPeerName s
+                                    return $ Just (bs, sa)
                         , sendReply = \_sa bs -> do
                             sendVC (sendTCP s) bs
                             T.tickle alive

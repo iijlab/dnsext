@@ -124,15 +124,37 @@ vcLimitMax = 65535
 --   message and the beginning of another.  A reader which is made
 --   afresh for each message drops what it read ahead, and those
 --   queries are never answered and never reported.
-recvMessage :: Int -> Socket -> ByteString -> IO (ByteString, ByteString)
-recvMessage lim sock rest0 = do
-    (lenbs, rest1) <- recvExactly 2 sock rest0
-    let len = decodeVCLength lenbs
-    when (len > lim) $
-        E.throwIO $
-            userError $
-                "message of " ++ show len ++ " bytes is over the limit of " ++ show lim
-    recvExactly len sock rest1
+--
+--   'Nothing' when the peer has closed the connection between messages,
+--   which is how a peer that has finished ends it.
+--
+-- >>> :set -XOverloadedStrings
+-- >>> import Network.Socket.ByteString (sendAll)
+-- >>> (a, b) <- socketPair AF_UNIX Stream defaultProtocol
+-- >>> sendAll a "\x00\x01x\x00\x02" >> close a
+-- >>> recvMessage 512 b ""
+-- Just ("x","\NUL\STX")
+-- >>> E.try (recvMessage 512 b "\NUL\STX") :: IO (Either IOError (Maybe (ByteString, ByteString)))
+-- Left user error (the connection closed in mid message)
+-- >>> (c, d) <- socketPair AF_UNIX Stream defaultProtocol
+-- >>> close c
+-- >>> recvMessage 512 d ""
+-- Nothing
+recvMessage :: Int -> Socket -> ByteString -> IO (Maybe (ByteString, ByteString))
+recvMessage lim sock rest0
+    | BS.null rest0 = do
+        bs <- NSB.recv sock 2048
+        if BS.null bs then return Nothing else Just <$> message bs
+    | otherwise = Just <$> message rest0
+  where
+    message rest = do
+        (lenbs, rest1) <- recvExactly 2 sock rest
+        let len = decodeVCLength lenbs
+        when (len > lim) $
+            E.throwIO $
+                userError $
+                    "message of " ++ show len ++ " bytes is over the limit of " ++ show lim
+        recvExactly len sock rest1
 
 recvExactly :: Int -> Socket -> ByteString -> IO (ByteString, ByteString)
 recvExactly n sock rest0 = go [rest0] (BS.length rest0)
@@ -142,12 +164,8 @@ recvExactly n sock rest0 = go [rest0] (BS.length rest0)
         | otherwise = do
             bs <- NSB.recv sock $ max 2048 (n - len)
             if BS.null bs
-                then E.throwIO $ userError $ ended len
+                then E.throwIO $ userError "the connection closed in mid message"
                 else go (bs : acc) (len + BS.length bs)
-    -- A peer which has finished closes between messages, which is not
-    -- the same thing as one which stops in the middle of one.
-    ended 0 = "the peer closed the connection"
-    ended _ = "the connection closed in mid message"
 
 -- | The address a peer really is.  What a socket reports for an IPv4
 --   peer is an IPv4-mapped IPv6 address -- @::ffff:192.0.2.1@ -- if it
