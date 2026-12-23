@@ -7,7 +7,6 @@ module DNS.ZoneFile.Lexer where
 import Control.Applicative
 import Control.Monad
 import qualified Data.ByteString.Lazy as LB
-import Numeric (readOct)
 
 -- other packages
 import Data.Word8
@@ -132,35 +131,38 @@ cstringbEscaped :: MonadParser W8 s m => m Word8
 cstringbEscaped = backslash *> satisfy "not isDigit && not `newline` && isPrint && isAscii || tab" check
   where check c = not (isDigit c) && not (isNewline c) && isPrint c && isAscii c || c == _tab
 
--- | octal represented byte
--- >>> runParser cstringbOct "\\177"
+-- | byte written as @\\DDD@, three decimal digits (RFC 1035 Sec 5.1)
+-- >>> runParser cstringbDDD "\\127"
 -- Right (127,"")
--- >>> runParser cstringbOct "\\377"
+-- >>> runParser cstringbDDD "\\255"
 -- Right (255,"")
--- >>> escapedOct i = fromString $ '\\' : printf "%03o" i
--- >>> octProp i = runParser cstringbOct (escapedOct i) == Right (i, "")
--- >>> all octProp [0..255]
+-- >>> escapedDDD i = fromString $ '\\' : printf "%03d" i
+-- >>> dddProp i = runParser cstringbDDD (escapedDDD i) == Right (i, "")
+-- >>> all dddProp [0..255]
 -- True
-{-# INLINEABLE cstringbOct #-}
-cstringbOct :: MonadParser W8 s m => m Word8
-cstringbOct = backslash *> (replicateM 3 oct >>= getOct)
+-- >>> isLeft $ runParser cstringbDDD "\\256"
+-- True
+{-# INLINEABLE cstringbDDD #-}
+cstringbDDD :: MonadParser W8 s m => m Word8
+cstringbDDD = backslash *> (replicateM 3 digit >>= getDDD)
   where
-    oct = satisfy "isOctDigit" isOctDigit
-    getOct ws = case [ v | (v, "") <- readOct $ map w8toChar ws ] of
-        []     -> raise ""
-        v : _  -> pure v
+    digit = satisfy "isDigit" isDigit
+    getDDD ws
+        | v > 255    = raise "DDD: greater than 255"
+        | otherwise  = pure $ fromIntegral v
+      where v = foldl (\a w -> a * 10 + fromIntegral (w - _0)) (0 :: Int) ws
 -- |
 -- >>> runParser cstringByte "zyx"
 -- Right (122,"yx")
 -- >>> runParser cstringByte "\\\t"
 -- Right (9,"")
 -- >>> runParser cstringByte "\\200"
--- Right (128,"")
+-- Right (200,"")
 {-# INLINEABLE cstringByte #-}
 cstringByte :: MonadParser W8 s m => m Word8
 cstringByte =
     cstringbSimple    <|>
-    cstringbOct       <|>
+    cstringbDDD       <|>
     cstringbEscaped
 
 {-# INLINEABLE quote #-}
