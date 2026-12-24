@@ -22,6 +22,9 @@ module DNS.DoX.Client (
 
     -- * ALPN
     doxPort,
+
+    -- * Resumption
+    decodeTLSResumption,
 )
 where
 
@@ -29,6 +32,7 @@ import DNS.Do53.Client
 import DNS.Do53.Internal
 import DNS.DoX.Imports
 import DNS.DoX.Internal
+import DNS.DoX.TLS (decodeTLSResumption)
 import qualified DNS.Log as Log
 import DNS.SVCB
 import DNS.Types

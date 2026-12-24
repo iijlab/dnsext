@@ -357,8 +357,7 @@ tcpServer env keys zoneAlist port TCPConf{..} addr =
   where
     settings =
         defaultServerSettings
-            { settingsGracefulCloseTimeout = 0 -- withClientSlot drains it
-            , settingsOnException = mishap env tcpSeldom
+            { settingsOnException = mishap env tcpSeldom
             }
 
 -- | A complaint made at most once in a while, with a count of the ones
