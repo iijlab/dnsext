@@ -127,7 +127,8 @@ foldResponse name localSynth deny reply
              env@Env{..} wstat reqM@DNSMessage{question=q0@(Question bn typ cls),identifier=ident,flags=reqF,ednsHeader=reqEH} qaction =
     handleRequest env wstat prefix reqM (pure . deny) ereply  result
   where
-    ereply rc = pure $ reply VR_Insecure $ replyDNSMessage reqEH nsid_ ident q0 rc resFlags [] []
+    -- RD is copied from the request (RFC 1035 4.1.1).
+    ereply rc = pure $ reply VR_Insecure $ replyDNSMessage reqEH nsid_ ident q0 rc resFlags{recDesired = recDesired reqF} [] []
     result q = foldResponse' name localSynth deny reply env wstat ident q reqF reqEH qaction
     prefix = name ++ ": orig-query " ++ show bn ++ " " ++ show typ ++ " " ++ show cls ++ ": "
 {- FOURMOLU_ENABLE -}
@@ -182,7 +183,8 @@ logQueryErrors prefix q = do
 {- FOURMOLU_DISABLE -}
 handleRequest :: Env -> WorkerStatOP -> String -> DNSMessage -> (String -> IO a) -> (RCODE -> IO a) -> (Question -> IO a) -> IO a
 handleRequest env wstat prefix DNSMessage{flags = reqF,ednsHeader=reqEH,question=q} _deny ereply h
-    | reqEH == DNS.InvalidEDNS   = ereply' DNS.ServFail   "InvalidEDNS"
+    -- A malformed OPT or more than one OPT (RFC 6891 6.1.1).
+    | reqEH == DNS.InvalidEDNS   = ereply' DNS.FormatErr  "InvalidEDNS"
     | not (DNS.recDesired reqF)  = ereply' DNS.Refused    "RD flag required"
     | otherwise                  = h q
   where
@@ -216,6 +218,13 @@ queryErrorReply reqEH nsid ident rq left right qe = case qe of
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
+-- |
+-- >>> :seti -XOverloadedStrings
+-- >>> eh reqEH = ednsHeader $ replyDNSMessage reqEH Nothing 0 (Question "example." A IN) NoErr resFlags [] []
+-- >>> eh NoEDNS
+-- NoEDNS
+-- >>> eh (EDNSheader defaultEDNS{ednsDnssecOk = True}) == EDNSheader defaultEDNS{ednsDnssecOk = True}
+-- True
 replyDNSMessage
     :: EDNSheader -> Maybe OD_NSID
     -> Identifier -> Question -> RCODE -> DNSFlags -> [RR] -> [RR] -> DNSMessage
@@ -231,15 +240,15 @@ replyDNSMessage reqEH nsid ident rq rcode flags rrs auth =
           , DNS.question = rq
           }
 
+-- | A response to a request with OPT has OPT too (RFC 6891 6.1.1).
+--   The DO bit is copied from the request (RFC 3225 3).
 withRequestEDNS :: Maybe OD_NSID -> DNSMessage -> EDNS -> DNSMessage
-withRequestEDNS nsid' res0 reqEDNS = addNSID nsid' res0
+withRequestEDNS nsid' res reqEDNS = ednsHeaderCases has no res (ednsHeader res)
   where
-    addNSID  Nothing    res  = res
-    addNSID (Just nsid) res  = ednsHeaderCases has no res (ednsHeader res)
-      where
-        fill = mapOData (\(OD_NSID{}) -> OData nsid) (ednsOptions reqEDNS)
-        has edns  = res{ednsHeader = EDNSheader edns{ednsOptions = fill ++ ednsOptions edns}}
-        no        = res{ednsHeader = EDNSheader defaultEDNS{ednsOptions = fill}}
+    fill = maybe [] (\nsid -> mapOData (\(OD_NSID{}) -> OData nsid) (ednsOptions reqEDNS)) nsid'
+    dok = ednsDnssecOk reqEDNS
+    has edns  = res{ednsHeader = EDNSheader edns{ednsDnssecOk = dok, ednsOptions = fill ++ ednsOptions edns}}
+    no        = res{ednsHeader = EDNSheader defaultEDNS{ednsDnssecOk = dok, ednsOptions = fill}}
 {- FOURMOLU_ENABLE -}
 
 filterWithDO :: RequestDO -> ([RR] -> [RR] -> a) -> ([RR] -> [RR] -> a)
@@ -293,13 +302,15 @@ rrListFromRRset reqDO rs@RRset{..} = case reqDO of
         ]
 
 {- FOURMOLU_DISABLE -}
+-- | RD is set, because only a request with RD reaches resolving.
+--   RD is copied from the request (RFC 1035 4.1.1).
 resFlags :: DNSFlags
 resFlags =
     DNSFlags
     { isResponse    = True
     , authAnswer    = False
     , trunCation    = False
-    , recDesired    = False
+    , recDesired    = True
     , recAvailable  = True
     , authenData    = False
     , chkDisable    = False
