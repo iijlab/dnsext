@@ -183,7 +183,8 @@ logQueryErrors prefix q = do
 {- FOURMOLU_DISABLE -}
 handleRequest :: Env -> WorkerStatOP -> String -> DNSMessage -> (String -> IO a) -> (RCODE -> IO a) -> (Question -> IO a) -> IO a
 handleRequest env wstat prefix DNSMessage{flags = reqF,ednsHeader=reqEH,question=q} _deny ereply h
-    | reqEH == DNS.InvalidEDNS   = ereply' DNS.ServFail   "InvalidEDNS"
+    -- A malformed OPT or more than one OPT (RFC 6891 6.1.1).
+    | reqEH == DNS.InvalidEDNS   = ereply' DNS.FormatErr  "InvalidEDNS"
     | not (DNS.recDesired reqF)  = ereply' DNS.Refused    "RD flag required"
     | otherwise                  = h q
   where
