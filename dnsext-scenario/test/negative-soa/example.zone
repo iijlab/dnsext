@@ -1,0 +1,10 @@
+; Names for the negative answers, one pair for each DO setting so that
+; neither finds the other's answer in the cache.  The nx names do not
+; exist (NXDOMAIN).  The nd names exist and have no A record (NODATA).
+$ORIGIN example.
+$TTL 60
+@	IN	SOA	ns.example. root.example. 1 3600 900 604800 60
+@	IN	NS	ns.example.
+ns	IN	{{AUTH_ADDR_RR}}
+nd-do0	IN	TXT	"no A here"
+nd-do1	IN	TXT	"no A here"

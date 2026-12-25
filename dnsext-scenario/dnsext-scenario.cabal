@@ -29,6 +29,8 @@ extra-source-files:
     test/denied-nodata/*.zone
     test/cache-ttl/*.conf
     test/cache-ttl/*.zone
+    test/negative-soa/*.conf
+    test/negative-soa/*.zone
     test/bad-algorithm/*.args
     test/bad-algorithm/*.conf
     test/bad-algorithm/*.zone
@@ -90,6 +92,7 @@ test-suite spec
         BadAlgorithmSpec
         BrokenEntSpec
         CacheTtlSpec
+        NegativeSoaSpec
         CnameChainSpec
         CnameExtraSpec
         ClasslessReverseSpec
