@@ -217,6 +217,13 @@ queryErrorReply reqEH nsid ident rq left right qe = case qe of
 {- FOURMOLU_ENABLE -}
 
 {- FOURMOLU_DISABLE -}
+-- |
+-- >>> :seti -XOverloadedStrings
+-- >>> eh reqEH = ednsHeader $ replyDNSMessage reqEH Nothing 0 (Question "example." A IN) NoErr resFlags [] []
+-- >>> eh NoEDNS
+-- NoEDNS
+-- >>> eh (EDNSheader defaultEDNS{ednsDnssecOk = True}) == EDNSheader defaultEDNS{ednsDnssecOk = True}
+-- True
 replyDNSMessage
     :: EDNSheader -> Maybe OD_NSID
     -> Identifier -> Question -> RCODE -> DNSFlags -> [RR] -> [RR] -> DNSMessage
@@ -232,15 +239,15 @@ replyDNSMessage reqEH nsid ident rq rcode flags rrs auth =
           , DNS.question = rq
           }
 
+-- | A response to a request with OPT has OPT too (RFC 6891 6.1.1).
+--   The DO bit is copied from the request (RFC 3225 3).
 withRequestEDNS :: Maybe OD_NSID -> DNSMessage -> EDNS -> DNSMessage
-withRequestEDNS nsid' res0 reqEDNS = addNSID nsid' res0
+withRequestEDNS nsid' res reqEDNS = ednsHeaderCases has no res (ednsHeader res)
   where
-    addNSID  Nothing    res  = res
-    addNSID (Just nsid) res  = ednsHeaderCases has no res (ednsHeader res)
-      where
-        fill = mapOData (\(OD_NSID{}) -> OData nsid) (ednsOptions reqEDNS)
-        has edns  = res{ednsHeader = EDNSheader edns{ednsOptions = fill ++ ednsOptions edns}}
-        no        = res{ednsHeader = EDNSheader defaultEDNS{ednsOptions = fill}}
+    fill = maybe [] (\nsid -> mapOData (\(OD_NSID{}) -> OData nsid) (ednsOptions reqEDNS)) nsid'
+    dok = ednsDnssecOk reqEDNS
+    has edns  = res{ednsHeader = EDNSheader edns{ednsDnssecOk = dok, ednsOptions = fill ++ ednsOptions edns}}
+    no        = res{ednsHeader = EDNSheader defaultEDNS{ednsDnssecOk = dok, ednsOptions = fill}}
 {- FOURMOLU_ENABLE -}
 
 filterWithDO :: RequestDO -> ([RR] -> [RR] -> a) -> ([RR] -> [RR] -> a)
