@@ -127,7 +127,8 @@ foldResponse name localSynth deny reply
              env@Env{..} wstat reqM@DNSMessage{question=q0@(Question bn typ cls),identifier=ident,flags=reqF,ednsHeader=reqEH} qaction =
     handleRequest env wstat prefix reqM (pure . deny) ereply  result
   where
-    ereply rc = pure $ reply VR_Insecure $ replyDNSMessage reqEH nsid_ ident q0 rc resFlags [] []
+    -- RD is copied from the request (RFC 1035 4.1.1).
+    ereply rc = pure $ reply VR_Insecure $ replyDNSMessage reqEH nsid_ ident q0 rc resFlags{recDesired = recDesired reqF} [] []
     result q = foldResponse' name localSynth deny reply env wstat ident q reqF reqEH qaction
     prefix = name ++ ": orig-query " ++ show bn ++ " " ++ show typ ++ " " ++ show cls ++ ": "
 {- FOURMOLU_ENABLE -}
@@ -293,13 +294,15 @@ rrListFromRRset reqDO rs@RRset{..} = case reqDO of
         ]
 
 {- FOURMOLU_DISABLE -}
+-- | RD is set, because only a request with RD reaches resolving.
+--   RD is copied from the request (RFC 1035 4.1.1).
 resFlags :: DNSFlags
 resFlags =
     DNSFlags
     { isResponse    = True
     , authAnswer    = False
     , trunCation    = False
-    , recDesired    = False
+    , recDesired    = True
     , recAvailable  = True
     , authenData    = False
     , chkDisable    = False
