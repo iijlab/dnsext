@@ -219,7 +219,7 @@ lookupRRsetEither logMark dom typ = lookupWithHandler h ((": " ++) . show . snd)
         nrrset = [validRRset nname nty cls nttl [rd] (s:ss) | (ResourceRecord nname nty cls nttl rd, s:|ss) <- nrrs]
         positive = positiveCases noSig checkDisabled valid
         noSig rds = noSigRRset srcDom SOA DNS.IN ttl rds
-        checkDisabled = checkDisabledRRset dom typ DNS.IN ttl
+        checkDisabled = checkDisabledRRset srcDom SOA DNS.IN ttl
         valid = validRRset srcDom SOA DNS.IN ttl
         ttl = ettl `min` sttl {- minimum ttl of empty-data and soa -}
 {- FOURMOLU_ENABLE -}
