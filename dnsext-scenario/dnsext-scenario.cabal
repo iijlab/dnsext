@@ -31,6 +31,8 @@ extra-source-files:
     test/cache-ttl/*.zone
     test/negative-soa/*.conf
     test/negative-soa/*.zone
+    test/negative-soa-insecure/*.conf
+    test/negative-soa-insecure/*.zone
     test/bad-algorithm/*.args
     test/bad-algorithm/*.conf
     test/bad-algorithm/*.zone
