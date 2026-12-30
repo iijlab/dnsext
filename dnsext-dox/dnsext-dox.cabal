@@ -83,8 +83,5 @@ test-suite spec
         http2-tls,
         network
 
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
-
     if impl(ghc >=8)
         default-extensions: Strict StrictData

@@ -108,9 +108,6 @@ executable workers-benchmark
         dnsext-utils,
         unix-time
 
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
-
     if impl(ghc >=8)
         default-extensions: Strict StrictData
 
@@ -142,9 +139,6 @@ test-suite spec
         hspec,
         hspec-expectations,
         stm
-
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
 
     if impl(ghc >=8)
         default-extensions: Strict StrictData

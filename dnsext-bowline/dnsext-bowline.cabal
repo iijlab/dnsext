@@ -69,9 +69,6 @@ executable bowline
         wai,
         warp
 
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
-
     if impl(ghc >=8)
         default-extensions: Strict StrictData
 
@@ -112,9 +109,6 @@ executable dug
         transformers,
         unix-time
 
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
-
     if impl(ghc >=8)
         default-extensions: Strict StrictData
 
@@ -139,9 +133,6 @@ executable ddrd
         network,
         stm,
         unix
-
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
 
     if impl(ghc >=8)
         default-extensions: Strict StrictData
@@ -211,9 +202,6 @@ executable clove
         time-manager,
         unix,
         unix-time
-
-    if (os(windows) && impl(ghc >=9.0))
-        ghc-options: -with-rtsopts=--io-manager=native
 
     if impl(ghc >=8)
         default-extensions: Strict StrictData

@@ -1,4 +1,3 @@
-{-# LANGUAGE CPP #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
@@ -41,9 +40,6 @@ where
 
 import Control.Concurrent (MVar, newMVar, withMVar)
 import Data.IP
-#ifdef mingw32_HOST_OS
-import Network.Socket (setSocketOption, SocketOption(..))
-#endif
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
@@ -63,12 +59,7 @@ import DNS.WorkerStats (BlockingStatOP, noopBlockingStat)
 data Seeds
     = -- | A path for \"resolv.conf\"
       -- where one or more IP addresses
-      -- of DNS servers should be found
-      -- on Unix.
-      -- Default DNS servers are
-      -- automatically detected
-      -- on Windows regardless of
-      -- the value of the file name.
+      -- of DNS servers should be found.
       SeedsFilePath FilePath
     | -- | A numeric IP address.
       SeedsAddr IP
@@ -337,7 +328,7 @@ defaultResolveActions =
         { ractionTimeoutTime = 3000000
         , ractionGenId = singleGenId
         , ractionGetTime = getEpochTime
-        , ractionSetSockOpt = rsso
+        , ractionSetSockOpt = \_ -> return ()
         , ractionLog = \_ _ ~_ -> return ()
         , ractionShortLog = False
         , ractionBlockingStat = noopBlockingStat
@@ -349,13 +340,6 @@ defaultResolveActions =
         , ractionValidate = True
         , ractionServerAltName = Nothing
         }
-
-rsso :: Socket -> IO ()
-#ifdef mingw32_HOST_OS
-rsso sock = setSocketOption sock RecvTimeOut 3000000
-#else
-rsso _ = return ()
-#endif
 
 ----------------------------------------------------------------
 
