@@ -37,6 +37,7 @@ import System.IO (
     stderr,
     stdout,
  )
+import System.IO.Error (catchIOError)
 
 -- other packages
 import System.Console.ANSI (hSetSGR, hSupportsANSIColor)
@@ -116,6 +117,17 @@ withStdLogger name oh lv body = do
 
 {- FOURMOLU_DISABLE -}
 -- | Creating logger based on 'Handle'.
+--
+-- >>> import System.IO (hClose)
+-- >>> import System.Timeout (timeout)
+-- >>> import GHC.IO.Handle (hDuplicate)
+-- >>> h <- hDuplicate stdout
+-- >>> (ops, lowOps) <- newHandleLogger (pure id) (pure h) hClose WARNING $ \o l -> pure (o, l)
+-- >>> _ <- forkIO $ runLogger lowOps
+-- >>> hClose h
+-- >>> timeout 2000000 $ putLines ops WARNING Nothing ["a line"] >> stopLogger lowOps
+-- logger: <stdout>: hPutStr: illegal operation (handle is closed)
+-- Just ()
 newHandleLogger
     :: IO ShowS                -- ^ Getting log source
     -> IO Handle               -- ^ Open
@@ -199,13 +211,18 @@ makeHandleLogger qsize getM open close loggerLevel k = do
             mdfy <- getM'
             toM $ writeTBQueue inQ $ \_ _ ck -> ck c (map mdfy xs)
 
-    run inQ mvar = loop
+    -- An IO error drops only the lines it was for; the logger keeps draining the queue.
+    run inQ mvar = loop . Just
       where
-        loop outFh = do
+        loop mfh = do
             me <- atomically (readTBQueue inQ)
-            let close' = close outFh >> putMVar mvar ()
-                reopen' = close outFh >> open' >>= loop
-            me close' reopen' $ \c xs -> logit outFh c xs >> loop outFh
+            let close' = mapM_ (tryIO . close) mfh >> putMVar mvar ()
+                reopen' = mapM_ (tryIO . close) mfh >> tryIO open' >>= loop
+            me close' reopen' $ \c xs -> mapM_ (\fh -> tryIO $ logit fh c xs) mfh >> loop mfh
+
+    tryIO :: IO b -> IO (Maybe b)
+    tryIO io = (Just <$> io) `catchIOError` \e ->
+        Nothing <$ catchIOError (hPutStrLn stderr $ "logger: " ++ show e) (\_ -> pure ())
 
     open' = open >>= \outFh -> hSetBuffering outFh LineBuffering $> outFh
 
